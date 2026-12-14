@@ -110,11 +110,57 @@ while true; do
   whiptail --msgbox "Bitte den Namen der Feuerwehr angeben (eine Zeile, ohne Zeilenumbruch)." 9 60 --title "$APP installieren"
 done
 
-while true; do
-  STORAGE=$(ask_input "Proxmox-Storage für den Container" 9 60 local-lvm) || abort_by_user
-  if [[ "$STORAGE" =~ ^[A-Za-z0-9._-]+$ ]] && pvesm status "$STORAGE" >/dev/null 2>&1; then break; fi
-  whiptail --msgbox "Storage '$STORAGE' nicht gefunden.\nBitte den exakten Storage-Namen angeben (siehe 'pvesm status' auf dem Host)." 10 60 --title "$APP installieren"
-done
+# Storage zur Auswahl anbieten statt Freitext: Einträge aus "pvesm status"
+# (OHNE Argument – die nimmt kein <storage> an!), gefiltert auf Storages, die
+# laut /etc/pve/storage.cfg Container-Rootfs aufnehmen koennen (content
+# images/rootdir). local-lvm wird, falls vorhanden, zuerst angeboten.
+storage_candidates() {
+  local active capable name s
+  # Listen auf eine Zeile mit Leerzeichen normalisieren (Zeilenumbrüche
+  # wuerden sonst die " $name "-Muster unten brechen)
+  active=$(pvesm status 2>/dev/null | awk 'NR>1{print $1}' | tr '\n' ' ' || true)
+  capable=$(awk '
+    /^[^ \t#][^:]*:/ { split($0, a, ":"); name = a[2]; gsub(/^[ \t]+|[ \t]+$/, "", name) }
+    /^[ \t]*content[ \t]/ && (index($0, "images") || index($0, "rootdir")) { print name }
+  ' /etc/pve/storage.cfg 2>/dev/null | tr '\n' ' ' || true)
+  # Bevorzugte Reihenfolge: local-lvm, local-zfs, local-btrfs zuerst
+  local preferred=" local-lvm local-zfs local-btrfs "
+  for s in local-lvm local-zfs local-btrfs; do
+    case " $active " in *" $s "*) echo "$s" ;; esac
+  done
+  # Dann alle faehigen (falls storage.cfg lesbar), sonst alle aktiven –
+  # jeweils ohne Duplikate und ohne die oben schon ausgegebenen
+  if [ -n "$capable" ]; then
+    for name in $capable; do
+      case " $active " in *" $name "*)
+        case "$preferred" in *" $name "*) ;; *) echo "$name" ;; esac
+      esac
+    done
+  else
+    for name in $active; do
+      case "$preferred" in *" $name "*) ;; *) echo "$name" ;; esac
+    done
+  fi
+}
+
+mapfile -t STORAGE_CANDIDATES < <(storage_candidates || true)
+if [ "${#STORAGE_CANDIDATES[@]}" -gt 0 ]; then
+  STORAGE_MENU_ITEMS=()
+  for s in "${STORAGE_CANDIDATES[@]}"; do
+    DESC=$(pvesm status 2>/dev/null | awk -v n="$s" '$1==n{print $2" (Status: "$3")"; exit}' || true)
+    [ -n "$DESC" ] || DESC="Storage"
+    STORAGE_MENU_ITEMS+=("$s" "$DESC")
+  done
+  STORAGE=$(whiptail --menu "Auf welchem Storage soll der Container liegen?\n(Es werden nur Storages angeboten, die Container aufnehmen koennen.)" \
+    16 65 8 "${STORAGE_MENU_ITEMS[@]}" --title "$APP installieren" 3>&1 1>&2 2>&3) || abort_by_user
+else
+  # Fallback: keine Storage-Liste ermittelbar -> Freitext, aber NICHT hart
+  # blockieren (pct create meldet einen falschen Namen definitive oben).
+  STORAGE=$(ask_input "Proxmox-Storage für den Container\n(Konnte keine Storage-Liste ermitteln – Name ggf. aus der Web-Oberfläche übernehmen)" 10 65 local-lvm) || abort_by_user
+  if ! pvesm status 2>/dev/null | awk 'NR>1{print $1}' | grep -qx "$STORAGE"; then
+    warn "Storage '$STORAGE' taucht in 'pvesm status' nicht auf. Die Installation läuft weiter – falls der Name falsch ist, scheitert gleich 'pct create' (dann mit 'pvesm status' den exakten Namen prüfen)."
+  fi
+fi
 
 while true; do
   BRIDGE=$(ask_input "Netzwerk-Bridge" 9 60 vmbr0) || abort_by_user
