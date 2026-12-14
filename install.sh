@@ -248,9 +248,22 @@ msg "Lade Debian-${DEBVER}-Vorlage (${HOST_ARCH}) (falls noch nicht vorhanden) �
 pveam update >/dev/null || fail "pveam update fehlgeschlagen (Netzverbindung/Katalog). Bitte erneut versuchen."
 TEMPLATE=$(pveam available --section system | grep "debian-${DEBVER}-standard_.*_${HOST_ARCH}" | awk '{print $2}' | tail -1 || true)
 [ -n "$TEMPLATE" ] || fail "Konnte keine Debian-${DEBVER}-Vorlage für Architektur ${HOST_ARCH} finden."
-if ! pveam list local "local:vztmpl/$TEMPLATE" >/dev/null 2>&1; then
+# ACHTUNG Signaturen: "pveam list" nimmt NUR <storage> (kein Volume als
+# zweites Argument!), "pvesm path" nimmt genau eine <VOLUME_ID>.
+# Daher Existenz über die Ausgaben/Pfade prüfen, nicht über Exit-Codes
+# falsch gebauter Aufrufe.
+template_present() {
+  pveam list local 2>/dev/null | grep -Fq "$TEMPLATE" && return 0
+  pvesm list local --content vztmpl 2>/dev/null | grep -Fq "vztmpl/$TEMPLATE" && return 0
+  pvesm path "local:vztmpl/$TEMPLATE" >/dev/null 2>&1 && return 0
+  return 1
+}
+if ! template_present; then
   pveam download local "$TEMPLATE" || fail "Template-Download fehlgeschlagen. Bitte Platz auf Storage 'local' und Netzverbindung prüfen."
-  pveam list local "local:vztmpl/$TEMPLATE" >/dev/null 2>&1 || fail "Template nach dem Download nicht auf 'local' gefunden."
+  # Der Download war erfolgreich (Exit 0) – falls die Listen-Abfragen das
+  # Template trotzdem nicht bestaetigen, NICHT hart abbrechen: pct create
+  # ist die definitive Pruefung und meldet einen echten Fehler klar.
+  template_present || warn "Template '$TEMPLATE' in den Storage-Listen nicht bestaetigt gefunden (Download selbst war erfolgreich). Weiter geht es – scheitert 'pct create', mit 'pveam list local' pruefen, ob 'local' das Template enthaelt."
 fi
 
 create_ct() {
