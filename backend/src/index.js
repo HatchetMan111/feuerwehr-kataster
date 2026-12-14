@@ -101,7 +101,11 @@ async function ensureAdminUser() {
     await ensureSchema();
     const { rows } = await pool.query('SELECT COUNT(*)::int AS count FROM users');
     if (rows[0].count === 0) {
-      const hash = await bcrypt.hash(process.env.ADMIN_PASSWORD || 'changeme', 10);
+      if (!process.env.ADMIN_PASSWORD) {
+        console.error('Kein ADMIN_PASSWORD gesetzt – kein Admin-Nutzer angelegt (kein bekanntes Standardpasswort mehr). Bitte ADMIN_PASSWORD in der .env setzen und Backend neu starten.');
+        return;
+      }
+      const hash = await bcrypt.hash(process.env.ADMIN_PASSWORD, 10);
       await pool.query(
         `INSERT INTO users (username, password_hash, role) VALUES ('admin', $1, 'admin')`,
         [hash]

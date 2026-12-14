@@ -51,6 +51,12 @@ Auf dem Proxmox-Host ausführen (nicht in einem Container):
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/HatchetMan111/feuerwehr-kataster/main/install.sh)"
 ```
 
+> Sicherheitshinweis: Das führt Code ungeprüft als root auf dem Proxmox-Host aus.
+> Wer reproduzierbar installieren will, ersetzt `main` in der URL durch einen
+> Release-Tag oder Commit-SHA und setzt zusätzlich
+> `FEUERWEHR_KATASTER_REF=<Tag|SHA>`, damit auch der Code im Container von
+> derselben Version geladen wird (z. B. `FEUERWEHR_KATASTER_REF=v1.0.0 bash -c "…"`).
+
 Das Skript fragt Container-ID, Hostname, Wehr-Name, Storage und Netzwerk-Bridge
 ab, erstellt den LXC-Container automatisch und startet die Anwendung. Am Ende
 werden die Zugangsdaten für den ersten Admin-Login angezeigt – **bitte das
@@ -88,6 +94,9 @@ Zertifikat ausstellen lassen (siehe Kommentare in `caddy/Caddyfile`).
 
 Falls ihr den Container lieber selbst anlegt:
 
+Template-Name an die Proxmox-Version anpassen (PVE 8: `debian-12-standard_…`,
+PVE 9: `debian-13-standard_…`; aktuelle Namen mit `pveam available --section system`):
+
 ```bash
 pct create 201 local:vztmpl/debian-12-standard_12.7-1_amd64.tar.zst \
   --hostname feuerwehr-kataster --cores 2 --memory 6144 --swap 1024 \
@@ -97,10 +106,13 @@ pct create 201 local:vztmpl/debian-12-standard_12.7-1_amd64.tar.zst \
 pct start 201
 pct exec 201 -- bash -c '
 set -e
+export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y ca-certificates curl gnupg git
 install -m 0755 -d /etc/apt/keyrings
-curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
+curl -fsSL --retry 3 https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
+FPR=$(gpg --show-keys --with-colons /etc/apt/keyrings/docker.asc 2>/dev/null | awk -F: "\$1==\"fpr\"{print \$10; exit}")
+[ "$FPR" = "9DC858229FC7DD38854AE2D88D81803C0EBFCD88" ] || { echo "Docker-Key-Fingerprint falsch" >&2; exit 1; }
 chmod a+r /etc/apt/keyrings/docker.asc
 ARCH=$(dpkg --print-architecture)
 CODENAME=$(. /etc/os-release && echo "$VERSION_CODENAME")
@@ -126,8 +138,11 @@ Im Container, im Projektordner:
 bash update.sh
 ```
 
-Das Skript holt die neueste Version und baut **alle** Container neu (auch
-Caddy). Bewusst so, nicht nur einzelne Dienste: Caddy hält Verbindungen zu
+Das Skript holt die neueste Version (nur Fast-Forward, bei lokalen Änderungen
+an getrackten Dateien bricht es ohne Überschreiben ab) und baut die
+Anwendungs-Container neu (PostGIS, Backend, beide Web-Oberflächen, Caddy).
+Der Tileserver wird bewusst **nicht** neu gestartet, damit das importierte
+Kartenmaterial bestehen bleibt. Bewusst so, nicht nur einzelne Dienste: Caddy hält Verbindungen zu
 den anderen Containern offen und hat früher teils noch mit einer bereits
 ersetzten, alten Container-Instanz weitergeredet, wenn nur einzelne Dienste
 neu gebaut wurden – Updates kamen dann nicht an, obwohl der neue Code längst
