@@ -2,88 +2,102 @@
 <html lang="de">
 <head>
 <meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 <title>Feuerwehr-Kataster</title>
-<link rel="manifest" href="manifest.json" />
+<meta name="description" content="Löschwasserquellen und Einsatzpunkte der Feuerwehr – lokal, offline-fähig." />
+<link rel="manifest" href="/manifest.webmanifest" />
 <meta name="theme-color" content="#0F6E56" />
-<link rel="apple-touch-icon" href="icons/icon-192.png" />
-<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css" />
-<link rel="stylesheet" href="style.css" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="default" />
+<meta name="apple-mobile-web-app-title" content="Kataster" />
+<meta name="mobile-web-app-capable" content="yes" />
+<link rel="icon" type="image/png" sizes="32x32" href="/icons/favicon-32.png" />
+<link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png" />
+<link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png" />
+<link rel="stylesheet" href="/vendor/leaflet/leaflet.css" />
+<link rel="stylesheet" href="/style.css" />
 </head>
 <body>
 <div id="app">
 
   <!-- Login -->
   <div id="login-screen">
-    <img id="login-logo" src="icons/icon-192.png" alt="" />
+    <img id="login-logo" src="/icons/icon-192.png" alt="" />
     <h1>Feuerwehr-Kataster</h1>
     <p>Bitte mit deinem Zugang anmelden.</p>
-    <form id="login-form">
-      <input type="text" id="login-username" placeholder="Benutzername" autocomplete="username" required />
-      <input type="password" id="login-password" placeholder="Passwort" autocomplete="current-password" required />
-      <button type="submit">Anmelden</button>
-      <div id="login-error"></div>
+    <form id="login-form" novalidate>
+      <div class="field">
+        <label for="login-username">Benutzername</label>
+        <input type="text" id="login-username" autocomplete="username" autocapitalize="none" spellcheck="false" required />
+      </div>
+      <div class="field">
+        <label for="login-password">Passwort</label>
+        <input type="password" id="login-password" autocomplete="current-password" required />
+      </div>
+      <button type="submit" id="login-submit">Anmelden</button>
+      <div id="login-error" class="form-error" role="alert"></div>
     </form>
   </div>
 
   <!-- Hauptansicht -->
   <div id="main-screen" style="display:none; flex-direction:column; height:100%;">
     <div id="topbar">
-      <div>
+      <div class="brand">
         <h1 id="wehr-title">Feuerwehr-Kataster</h1>
         <p id="wehr-subtitle">Löschwasser &amp; Einsatzpunkte</p>
       </div>
       <div id="topbar-actions">
-        <span id="offline-badge">Offline – zeige gespeicherte Daten</span>
+        <span id="offline-badge" role="status">Offline – gespeicherte Daten</span>
         <!-- Ansichtswechsel für große Bildschirme (statt der Bottom-Navigation) -->
-        <div id="desktop-nav">
-          <button class="nav-btn active" data-view="map"><span class="nav-icon">🗺️</span><span>Karte</span></button>
-          <button class="nav-btn" data-view="list"><span class="nav-icon">📋</span><span>Liste</span></button>
-          <button class="nav-btn" data-view="settings"><span class="nav-icon">⚙️</span><span>Mehr</span></button>
+        <div id="desktop-nav" role="navigation" aria-label="Hauptansicht">
+          <button class="nav-btn active" data-view="map" aria-pressed="true"><span class="nav-icon" aria-hidden="true">🗺️</span><span>Karte</span></button>
+          <button class="nav-btn" data-view="list" aria-pressed="false"><span class="nav-icon" aria-hidden="true">📋</span><span>Liste</span></button>
+          <button class="nav-btn" data-view="settings" aria-pressed="false"><span class="nav-icon" aria-hidden="true">⚙️</span><span>Mehr</span></button>
         </div>
       </div>
     </div>
 
-    <div id="disk-warning" style="display:none;">
+    <div id="disk-warning" style="display:none;" role="status">
       ⚠️ Speicherplatz auf dem Server wird knapp<span id="disk-warning-percent"></span> – bitte Admin informieren.
-      <button type="button" id="disk-warning-dismiss">✕</button>
+      <button type="button" id="disk-warning-dismiss" aria-label="Hinweis schließen">✕</button>
     </div>
 
-    <div id="filters">
-      <button class="chip teal" data-color="teal">Wasserquellen</button>
-      <button class="chip coral" data-color="coral">Gefahren</button>
-      <button class="chip gray" data-color="gray">Sonstiges</button>
+    <div id="filters" role="group" aria-label="Kategorien filtern">
+      <button type="button" class="chip all active" data-color="all" aria-pressed="true">Alle</button>
+      <button type="button" class="chip teal active" data-color="teal" aria-pressed="true"><span class="chip-dot" aria-hidden="true"></span>Wasserquellen<span class="chip-count" data-count="teal"></span></button>
+      <button type="button" class="chip coral active" data-color="coral" aria-pressed="true"><span class="chip-dot" aria-hidden="true"></span>Gefahren<span class="chip-count" data-count="coral"></span></button>
+      <button type="button" class="chip gray active" data-color="gray" aria-pressed="true"><span class="chip-dot" aria-hidden="true"></span>Sonstiges<span class="chip-count" data-count="gray"></span></button>
     </div>
 
     <div id="view-map" class="view active">
       <div id="map"></div>
-      <button class="fab" id="fab-add" title="Neuen Punkt anlegen">+</button>
+      <div id="map-loading" role="status" hidden><span class="spinner" aria-hidden="true"></span> Punkte werden geladen …</div>
+      <button class="fab" id="fab-add" aria-label="Neuen Punkt anlegen" title="Neuen Punkt anlegen">+</button>
 
       <!-- Leichter Hinweis beim Platzieren eines neuen Punkts (blockiert die Karte NICHT) -->
-      <div id="placement-banner">
+      <div id="placement-banner" role="status">
         <span>Tippe auf die Karte, um die Position zu wählen</span>
         <button type="button" id="placement-cancel">Abbrechen</button>
       </div>
 
       <!-- Vollbild-Foto -->
-      <div id="photo-lightbox">
-        <button id="photo-lightbox-close">✕</button>
+      <div id="photo-lightbox" role="dialog" aria-modal="true" aria-label="Foto in voller Größe">
+        <button id="photo-lightbox-close" aria-label="Foto schließen">✕</button>
         <img id="photo-lightbox-img" alt="Foto der Örtlichkeit in voller Größe" />
       </div>
 
       <!-- Detailkarte -->
-      <div id="sheet">
-        <button id="sheet-close">✕</button>
+      <div id="sheet" role="dialog" aria-labelledby="sheet-title">
+        <button id="sheet-close" aria-label="Detailansicht schließen">✕</button>
         <img id="sheet-photo" style="display:none;" alt="Foto der Örtlichkeit" />
         <h2 id="sheet-title">–</h2>
         <p class="subtitle" id="sheet-subtitle">–</p>
         <div class="sheet-row"><span>Zugänglichkeit</span><span id="sheet-access">–</span></div>
         <div class="sheet-row"><span>Zustand</span><span id="sheet-condition">–</span></div>
         <div class="sheet-row"><span>Eigentümer</span><span id="sheet-owner">–</span></div>
-        <div class="sheet-row">
-          <span>Letzte Prüfung</span>
-          <span id="sheet-checked">–</span>
-        </div>
+        <div class="sheet-row"><span>Telefon</span><a id="sheet-phone">–</a></div>
+        <div class="sheet-row"><span>Schlüssel / Zugang</span><span id="sheet-key">–</span></div>
+        <div class="sheet-row"><span>Letzte Prüfung</span><span id="sheet-checked">–</span></div>
         <p id="sheet-overdue-warning" style="display:none;">⚠️ Prüfung überfällig</p>
         <div class="sheet-actions">
           <button id="sheet-edit">Bearbeiten</button>
@@ -93,57 +107,58 @@
       </div>
 
       <!-- Verlauf einer Örtlichkeit -->
-      <div id="history-overlay">
+      <div id="history-overlay" role="dialog" aria-modal="true" aria-labelledby="history-title">
         <div id="history-panel">
-          <button id="history-close">✕</button>
-          <h2>Änderungsverlauf</h2>
+          <button id="history-close" aria-label="Verlauf schließen">✕</button>
+          <h2 id="history-title">Änderungsverlauf</h2>
           <div id="history-list"></div>
         </div>
       </div>
 
       <!-- Formular: erscheint erst NACHDEM die Position auf der Karte gewählt wurde -->
-      <div id="form-overlay">
-        <form id="point-form">
+      <div id="form-overlay" role="dialog" aria-modal="true" aria-labelledby="form-title">
+        <form id="point-form" novalidate>
           <h2 id="form-title">Neuen Punkt anlegen</h2>
-          <p class="hint">Position: <span id="form-coords">– noch keine Position –</span> (zum Ändern erneut tippen oder den Marker ziehen)</p>
+          <p class="hint">Position: <span id="form-coords">– noch keine Position –</span><br />Zum Ändern erneut auf die Karte tippen oder den Marker ziehen.</p>
+          <div id="form-error" class="form-error" role="alert"></div>
 
           <div class="form-section">
-            <label>Name</label>
-            <input type="text" id="f-name" placeholder="z.B. Löschteich Amtshof" required />
+            <label for="f-name">Name <span class="required" aria-hidden="true">*</span></label>
+            <input type="text" id="f-name" maxlength="200" placeholder="z. B. Löschteich Amtshof" required />
 
-            <label>Kategorie</label>
+            <label for="f-category">Kategorie <span class="required" aria-hidden="true">*</span></label>
             <select id="f-category" required></select>
 
-            <label>Fassungsvermögen (Liter)</label>
-            <input type="number" inputmode="numeric" id="f-capacity" placeholder="z.B. 80000" />
+            <label for="f-capacity">Fassungsvermögen (Liter)</label>
+            <input type="number" inputmode="numeric" min="0" step="1" id="f-capacity" placeholder="z. B. 80000" />
           </div>
 
           <div class="form-section">
-            <label>Zugänglichkeit</label>
-            <input type="text" id="f-access" placeholder="z.B. LKW-tauglich, Saugschlauch 110mm" />
+            <label for="f-access">Zugänglichkeit</label>
+            <input type="text" id="f-access" maxlength="300" placeholder="z. B. LKW-tauglich, Saugschlauch 110 mm" />
 
-            <label>Zustand / Bemerkung</label>
-            <textarea id="f-condition" placeholder="z.B. verlandet im Sommer"></textarea>
+            <label for="f-condition">Zustand / Bemerkung</label>
+            <textarea id="f-condition" maxlength="2000" placeholder="z. B. verlandet im Sommer"></textarea>
 
-            <label>Schlüssel-Depot / Zugang</label>
-            <input type="text" id="f-key" placeholder="z.B. Schlüsselrohr am Hoftor" />
+            <label for="f-key">Schlüssel-Depot / Zugang</label>
+            <input type="text" id="f-key" maxlength="500" placeholder="z. B. Schlüsselrohr am Hoftor" />
           </div>
 
           <div class="form-section">
-            <label>Eigentümer</label>
-            <input type="text" id="f-owner" placeholder="Name" />
+            <label for="f-owner">Eigentümer</label>
+            <input type="text" id="f-owner" maxlength="200" placeholder="Name" />
 
-            <label>Telefonnummer Eigentümer</label>
-            <input type="tel" id="f-phone" placeholder="Telefonnummer" />
+            <label for="f-phone">Telefonnummer Eigentümer</label>
+            <input type="tel" id="f-phone" maxlength="60" placeholder="Telefonnummer" />
           </div>
 
           <div class="form-section">
-            <label>Letzte Prüfung</label>
+            <label for="f-checked">Letzte Prüfung</label>
             <input type="date" id="f-checked" />
 
-            <label>Foto (optional)</label>
+            <label for="f-photo">Foto (optional)</label>
             <input type="file" id="f-photo" accept="image/*" />
-            <img id="f-photo-preview" style="display:none;" alt="Vorschau" />
+            <img id="f-photo-preview" style="display:none;" alt="Vorschau des gewählten Fotos" />
           </div>
 
           <div class="form-actions">
@@ -155,6 +170,10 @@
     </div>
 
     <div id="view-list" class="view">
+      <div class="list-toolbar">
+        <label for="list-search">Punkte durchsuchen</label>
+        <input type="search" id="list-search" placeholder="Punkte durchsuchen …" autocomplete="off" />
+      </div>
       <div id="mobile-point-list"></div>
     </div>
 
@@ -168,24 +187,29 @@
           <span id="wehrname-display">–</span>
           <button type="button" id="wehrname-edit-btn" style="display:none;">Ändern</button>
         </div>
-        <form id="wehrname-form" style="display:none;">
-          <label>Name der Feuerwehr</label>
-          <input type="text" id="s-wehrname" />
-          <label>Prüfintervall (Monate, ab wann "überfällig" angezeigt wird)</label>
+        <form id="wehrname-form" style="display:none;" novalidate>
+          <label for="s-wehrname">Name der Feuerwehr</label>
+          <input type="text" id="s-wehrname" maxlength="120" />
+          <label for="s-overdue-months">Prüfintervall (Monate, ab wann „überfällig“ angezeigt wird)</label>
           <input type="number" id="s-overdue-months" min="1" max="120" />
+          <div id="wehrname-error" class="form-error" role="alert"></div>
           <div class="settings-actions">
             <button type="button" class="btn-cancel" id="wehrname-cancel">Abbrechen</button>
-            <button type="submit" class="btn-save">Speichern</button>
+            <button type="submit" class="btn-save" id="wehrname-save">Speichern</button>
           </div>
         </form>
 
         <h2>Passwort ändern</h2>
-        <form id="password-form">
-          <input type="password" id="s-new-password" placeholder="Neues Passwort (mind. 8 Zeichen)" required />
-          <input type="password" id="s-new-password-repeat" placeholder="Wiederholen" required />
-          <div id="password-error" class="hint"></div>
+        <form id="password-form" novalidate>
+          <label for="s-current-password">Aktuelles Passwort</label>
+          <input type="password" id="s-current-password" autocomplete="current-password" required />
+          <label for="s-new-password">Neues Passwort (mind. 8 Zeichen)</label>
+          <input type="password" id="s-new-password" autocomplete="new-password" minlength="8" required />
+          <label for="s-new-password-repeat">Neues Passwort wiederholen</label>
+          <input type="password" id="s-new-password-repeat" autocomplete="new-password" required />
+          <div id="password-error" class="form-error" role="alert"></div>
           <div class="settings-actions">
-            <button type="submit" class="btn-save">Passwort ändern</button>
+            <button type="submit" class="btn-save" id="password-save">Passwort ändern</button>
           </div>
         </form>
 
@@ -193,21 +217,23 @@
       </div>
     </div>
 
-    <div id="bottom-nav">
-      <button class="nav-btn active" data-view="map">
-        <span class="nav-icon">🗺️</span><span>Karte</span>
+    <div id="bottom-nav" role="navigation" aria-label="Hauptansicht">
+      <button class="nav-btn active" data-view="map" aria-pressed="true">
+        <span class="nav-icon" aria-hidden="true">🗺️</span><span>Karte</span>
       </button>
-      <button class="nav-btn" data-view="list">
-        <span class="nav-icon">📋</span><span>Liste</span>
+      <button class="nav-btn" data-view="list" aria-pressed="false">
+        <span class="nav-icon" aria-hidden="true">📋</span><span>Liste</span>
       </button>
-      <button class="nav-btn" data-view="settings">
-        <span class="nav-icon">⚙️</span><span>Mehr</span>
+      <button class="nav-btn" data-view="settings" aria-pressed="false">
+        <span class="nav-icon" aria-hidden="true">⚙️</span><span>Mehr</span>
       </button>
     </div>
   </div>
+
+  <div id="toast-region" aria-live="polite" aria-atomic="false"></div>
 </div>
 
-<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
-<script src="app.js"></script>
+<script src="/vendor/leaflet/leaflet.js"></script>
+<script src="/app.js"></script>
 </body>
 </html>

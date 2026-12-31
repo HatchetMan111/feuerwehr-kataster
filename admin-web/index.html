@@ -2,77 +2,110 @@
 <html lang="de">
 <head>
 <meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 <title>Feuerwehr-Kataster – Verwaltung</title>
-<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css" />
+<link rel="icon" type="image/png" sizes="32x32" href="favicon-32.png" />
+<link rel="stylesheet" href="vendor/leaflet/leaflet.css" />
 <link rel="stylesheet" href="style.css" />
 </head>
 <body>
 
 <div id="login-screen">
+  <img id="login-logo" src="icon-192.png" alt="" />
   <h1>Feuerwehr-Kataster – Verwaltung</h1>
-  <form id="login-form">
-    <input type="text" id="login-username" placeholder="Benutzername" autocomplete="username" required />
-    <input type="password" id="login-password" placeholder="Passwort" autocomplete="current-password" required />
-    <button type="submit">Anmelden</button>
-    <div id="login-error"></div>
+  <p class="login-hint">Anmeldung mit deinem Kataster-Zugang</p>
+  <form id="login-form" novalidate>
+    <div class="field">
+      <label for="login-username">Benutzername</label>
+      <input type="text" id="login-username" autocomplete="username" autocapitalize="none" spellcheck="false" required />
+    </div>
+    <div class="field">
+      <label for="login-password">Passwort</label>
+      <input type="password" id="login-password" autocomplete="current-password" required />
+    </div>
+    <button type="submit" id="login-submit">Anmelden</button>
+    <div id="login-error" class="form-error" role="alert"></div>
   </form>
 </div>
 
 <div id="app-shell">
   <div id="sidebar">
     <div id="sidebar-header">
-      <h1 id="wehr-title">Feuerwehr-Kataster</h1>
-      <p>Verwaltungsoberfläche</p>
-      <button id="new-point-btn">+ Neuen Punkt anlegen</button>
+      <div class="sidebar-title-row">
+        <div>
+          <h1 id="wehr-title">Feuerwehr-Kataster</h1>
+          <p>Verwaltungsoberfläche</p>
+        </div>
+        <a id="open-app-link" href="/" title="Zur Einsatz-App wechseln">Einsatz-App ↗</a>
+      </div>
+      <button id="new-point-btn"><span aria-hidden="true">+</span> Neuen Punkt anlegen</button>
     </div>
     <div id="search-row">
+      <label for="point-search">Punkte durchsuchen</label>
       <input type="search" id="point-search" placeholder="Punkte durchsuchen …" autocomplete="off" />
     </div>
-    <div id="point-list"></div>
+    <div id="point-list" aria-live="polite"></div>
 
     <div id="user-admin" style="display:none;">
-      <h3>Neuen Nutzer anlegen (nur Admin)</h3>
-      <form id="user-form">
-        <input type="text" id="u-username" placeholder="Benutzername" required style="flex:1 1 100px;" />
-        <input type="password" id="u-password" placeholder="Passwort (mind. 8 Zeichen)" minlength="8" required style="flex:1 1 100px;" />
+      <h3>Neuen Nutzer anlegen</h3>
+      <form id="user-form" novalidate>
+        <label for="u-username">Benutzername</label>
+        <input type="text" id="u-username" autocomplete="off" maxlength="50" required />
+        <label for="u-password">Passwort (mind. 8 Zeichen)</label>
+        <input type="password" id="u-password" autocomplete="new-password" minlength="8" required />
+        <label for="u-role">Rolle</label>
         <select id="u-role">
-          <option value="gruppenfuehrer">Gruppenführer</option>
-          <option value="admin">Admin</option>
+          <option value="gruppenfuehrer">Gruppenführer (anlegen &amp; bearbeiten)</option>
+          <option value="admin">Admin (zusätzlich löschen &amp; Nutzerverwalten)</option>
         </select>
-        <button type="submit">Anlegen</button>
+        <div id="user-error" class="form-error" role="alert"></div>
+        <button type="submit" id="user-submit">Nutzer anlegen</button>
       </form>
-      <button type="button" id="deleted-points-btn" style="margin-top:8px; width:100%;">Gelöschte Punkte anzeigen</button>
+      <button type="button" id="deleted-points-btn">Gelöschte Punkte anzeigen</button>
     </div>
 
     <div id="account-section">
       <h3>Mein Konto (<span id="whoami-name">–</span>)</h3>
 
-      <div id="wehrname-row" style="display:none; flex-wrap: wrap;">
-        <input type="text" id="s-wehrname" placeholder="Name der Feuerwehr" />
-        <input type="number" id="s-overdue-months" min="1" max="120" placeholder="Prüfintervall (Monate)" style="max-width:160px;" />
-        <button type="button" id="wehrname-save-btn">Speichern</button>
+      <div id="wehrname-row" style="display:none;">
+        <label for="s-wehrname">Name der Feuerwehr</label>
+        <input type="text" id="s-wehrname" maxlength="120" />
+        <label for="s-overdue-months">Prüfintervall (Monate)</label>
+        <input type="number" id="s-overdue-months" min="1" max="120" />
+        <div id="settings-error" class="form-error" role="alert"></div>
+        <button type="button" id="wehrname-save-btn">Einstellungen speichern</button>
       </div>
 
-      <form id="password-form">
-        <input type="password" id="s-new-password" placeholder="Neues Passwort (mind. 8 Zeichen)" minlength="8" required style="flex:1 1 100px;" />
-        <input type="password" id="s-new-password-repeat" placeholder="Wiederholen" required style="flex:1 1 100px;" />
-        <button type="submit">Passwort ändern</button>
+      <form id="password-form" novalidate>
+        <label for="s-current-password">Aktuelles Passwort</label>
+        <input type="password" id="s-current-password" autocomplete="current-password" required />
+        <label for="s-new-password">Neues Passwort (mind. 8 Zeichen)</label>
+        <input type="password" id="s-new-password" autocomplete="new-password" minlength="8" required />
+        <label for="s-new-password-repeat">Neues Passwort wiederholen</label>
+        <input type="password" id="s-new-password-repeat" autocomplete="new-password" required />
+        <div id="password-error" class="form-error" role="alert"></div>
+        <button type="submit" id="password-submit">Passwort ändern</button>
       </form>
-      <div id="password-error" class="hint"></div>
 
       <button type="button" id="logout-btn">Abmelden</button>
     </div>
   </div>
 
   <div id="map-area">
-    <div id="disk-warning" style="display:none;">
+    <div id="disk-warning" style="display:none;" role="status">
       ⚠️ Speicherplatz auf dem Server wird knapp<span id="disk-warning-percent"></span> – bitte kümmern.
-      <button type="button" id="disk-warning-dismiss">✕</button>
+      <button type="button" id="disk-warning-dismiss" aria-label="Hinweis schließen">✕</button>
     </div>
     <div id="map"></div>
+    <div id="map-loading" role="status" hidden><span class="spinner" aria-hidden="true"></span> Punkte werden geladen …</div>
 
-    <div id="detail-panel">
+    <div id="placement-banner" role="status">
+      <span>Auf die Karte klicken, um die Position für den neuen Punkt zu wählen</span>
+      <button type="button" id="placement-cancel">Abbrechen</button>
+    </div>
+
+    <div id="detail-panel" role="dialog" aria-labelledby="detail-title">
+      <button id="detail-close" aria-label="Detailansicht schließen">✕</button>
       <img id="detail-photo" style="display:none;" alt="Foto der Örtlichkeit" />
       <h2 id="detail-title">–</h2>
       <div class="detail-row"><span>Kategorie</span><span id="detail-category">–</span></div>
@@ -93,72 +126,75 @@
   </div>
 </div>
 
-<div id="history-overlay">
+<div id="history-overlay" role="dialog" aria-modal="true" aria-labelledby="history-title">
   <div id="history-panel">
-    <button id="history-close">✕</button>
-    <h2>Änderungsverlauf</h2>
+    <button id="history-close" aria-label="Verlauf schließen">✕</button>
+    <h2 id="history-title">Änderungsverlauf</h2>
     <div id="history-list"></div>
   </div>
 </div>
 
-<div id="deleted-points-overlay">
+<div id="deleted-points-overlay" role="dialog" aria-modal="true" aria-labelledby="deleted-points-title">
   <div id="deleted-points-panel" class="modal-panel">
-    <button id="deleted-points-close">✕</button>
-    <h2>Gelöschte Punkte</h2>
+    <button id="deleted-points-close" aria-label="Gelöschte Punkte schließen">✕</button>
+    <h2 id="deleted-points-title">Gelöschte Punkte</h2>
     <div id="deleted-points-list"></div>
   </div>
 </div>
 
 <!-- Vollbild-Foto (per Klick auf das Foto im Detailpanel) -->
-<div id="admin-lightbox">
-  <button id="admin-lightbox-close">✕</button>
+<div id="admin-lightbox" role="dialog" aria-modal="true" aria-label="Foto in voller Größe">
+  <button id="admin-lightbox-close" aria-label="Foto schließen">✕</button>
   <img id="admin-lightbox-img" alt="Foto der Örtlichkeit in voller Größe" />
 </div>
 
-<div id="form-overlay">
-  <form id="point-form">
+<div id="form-overlay" role="dialog" aria-modal="true" aria-labelledby="form-title">
+  <form id="point-form" novalidate>
     <h2 id="form-title">Neuen Punkt anlegen</h2>
-    <p class="hint">Auf die Karte klicken, um die Position zu setzen. Aktuell: <span id="form-coords">– noch keine Position –</span></p>
+    <p class="hint">Position: <span id="form-coords">– noch keine Position –</span><br />Zum Ändern am Desktop auf die Karte klicken oder den Marker ziehen.</p>
+    <div id="form-error" class="form-error" role="alert"></div>
 
-    <label>Name</label>
-    <input type="text" id="f-name" required />
+    <label for="f-name">Name <span class="required" aria-hidden="true">*</span></label>
+    <input type="text" id="f-name" maxlength="200" required />
 
-    <label>Kategorie</label>
+    <label for="f-category">Kategorie <span class="required" aria-hidden="true">*</span></label>
     <select id="f-category" required></select>
 
-    <label>Fassungsvermögen (Liter)</label>
-    <input type="number" id="f-capacity" />
+    <label for="f-capacity">Fassungsvermögen (Liter)</label>
+    <input type="number" id="f-capacity" min="0" step="1" inputmode="numeric" />
 
-    <label>Zugänglichkeit</label>
-    <input type="text" id="f-access" />
+    <label for="f-access">Zugänglichkeit</label>
+    <input type="text" id="f-access" maxlength="300" />
 
-    <label>Zustand / Bemerkung</label>
-    <textarea id="f-condition"></textarea>
+    <label for="f-condition">Zustand / Bemerkung</label>
+    <textarea id="f-condition" maxlength="2000"></textarea>
 
-    <label>Eigentümer</label>
-    <input type="text" id="f-owner" />
+    <label for="f-owner">Eigentümer</label>
+    <input type="text" id="f-owner" maxlength="200" />
 
-    <label>Telefonnummer Eigentümer</label>
-    <input type="text" id="f-phone" />
+    <label for="f-phone">Telefonnummer Eigentümer</label>
+    <input type="tel" id="f-phone" maxlength="60" />
 
-    <label>Schlüssel-Depot / Zugang</label>
-    <input type="text" id="f-key" />
+    <label for="f-key">Schlüssel-Depot / Zugang</label>
+    <input type="text" id="f-key" maxlength="500" />
 
-    <label>Letzte Prüfung</label>
+    <label for="f-checked">Letzte Prüfung</label>
     <input type="date" id="f-checked" />
 
-    <label>Foto (optional)</label>
+    <label for="f-photo">Foto (optional)</label>
     <input type="file" id="f-photo" accept="image/*" />
-    <img id="f-photo-preview" style="display:none;" alt="Vorschau" />
+    <img id="f-photo-preview" style="display:none;" alt="Vorschau des gewählten Fotos" />
 
     <div class="form-actions">
       <button type="button" class="btn-cancel" id="form-cancel">Abbrechen</button>
-      <button type="submit" class="btn-save">Speichern</button>
+      <button type="submit" class="btn-save" id="form-save">Speichern</button>
     </div>
   </form>
 </div>
 
-<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<div id="toast-region" aria-live="polite" aria-atomic="false"></div>
+
+<script src="vendor/leaflet/leaflet.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

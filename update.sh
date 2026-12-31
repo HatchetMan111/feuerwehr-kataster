@@ -30,7 +30,12 @@ else
   if git status --porcelain --untracked-files=no | grep -q .; then
     fail "Es gibt lokale Änderungen an getrackten Dateien (z. B. Caddyfile). Erst sichern/prüfen mit 'git status' – Update abgebrochen (nichts überschrieben, kein Merge)."
   fi
-  git merge --ff-only FETCH_HEAD || fail "Fast-Forward auf den gerade geladenen Stand nicht möglich (lokaler Stand weicht ab). Bitte mit 'git log' prüfen – nichts wurde zusammengeführt."
+  if git symbolic-ref -q HEAD >/dev/null; then
+    git merge --ff-only FETCH_HEAD || fail "Fast-Forward auf den gerade geladenen Stand nicht möglich (lokaler Stand weicht ab). Bitte mit 'git log' prüfen – nichts wurde zusammengeführt."
+  else
+    # Gepinnte Installation (detached HEAD) auf den aktuellen main-Stand holen
+    git checkout -B main FETCH_HEAD || fail "Checkout des main-Stands fehlgeschlagen."
+  fi
 fi
 
 echo "Baue Container neu und starte die Anwendung..."
@@ -39,6 +44,13 @@ echo "Baue Container neu und starte die Anwendung..."
 # nur crash-loop'en, wenn er hier unabsichtlich mitgestartet wird.
 docker compose --env-file .env up -d --force-recreate --build postgis backend admin-web einsatz-pwa caddy \
   || fail "docker compose up fehlgeschlagen. Details: docker compose logs"
+
+# Läuft der Tileserver bereits, neue Konfiguration/Image übernehmen, ohne das
+# importierte Kartenmaterial (Named Volume) anzufassen.
+if docker compose --env-file .env ps --status running --services 2>/dev/null | grep -qx tileserver; then
+  docker compose --env-file .env up -d --no-deps tileserver \
+    || echo "[Update] WARNUNG: Tileserver konnte nicht neu gestartet werden – später prüfen: docker compose ps"
+fi
 
 echo "Prüfe, ob die Anwendung antwortet..."
 HEALTH_OK=0
@@ -61,4 +73,4 @@ if [ "$HEALTH_OK" -ne 1 ]; then
 fi
 
 echo "Update abgeschlossen. Die Anwendung läuft mit der neuesten Version."
-echo "Hinweis: Der Tileserver wurde bewusst nicht neu gestartet (Kartenmaterial bleibt bestehen)."
+echo "Hinweis: Das importierte Kartenmaterial bleibt unverändert erhalten."

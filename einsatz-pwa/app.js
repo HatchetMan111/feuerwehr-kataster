@@ -6,129 +6,232 @@ const COLORS = {
   teal:  { marker: '#0F6E56', ring: '#5DCAA5', dark: '#04342C' },
   coral: { marker: '#993C1D', ring: '#E0A088', dark: '#4A1B0C' },
   gray:  { marker: '#5F5E5A', ring: '#C9C7BE', dark: '#2C2C2A' },
-  blue:  { marker: '#378ADD', ring: '#A8CDEF', dark: '#1C4A73' },
+  blue:  { marker: '#2F7BC4', ring: '#A8CDEF', dark: '#1C4A73' },
+};
+const CHIP_COLORS = ['teal', 'coral', 'gray'];
+const FIELD_LABELS = {
+  name: 'Name',
+  category_id: 'Kategorie',
+  capacity_liters: 'Fassungsvermögen',
+  accessibility: 'Zugänglichkeit',
+  condition_note: 'Zustand',
+  owner_name: 'Eigentümer',
+  owner_phone: 'Telefon',
+  key_deposit_note: 'Schlüssel/Zugang',
+  last_checked: 'Letzte Prüfung',
+};
+const HISTORY_LABELS = {
+  created: 'Angelegt',
+  updated: 'Geändert',
+  deleted: 'Gelöscht',
+  photo_updated: 'Foto aktualisiert',
+  restored: 'Wiederhergestellt',
 };
 
-let map, markersLayer, categories = [];
-let categoryCursor = { teal: -1, coral: -1, gray: -1 };
+let map, markersLayer;
+let categories = [];
+let allPoints = [];
+let pendingPoints = [];
+let activeColors = new Set(CHIP_COLORS);
 let initialFitDone = false;
 let pendingClickLatLng = null;
 let editingPointId = null;
 let placementMode = false;
 let tempMarker = null;
+let homeView = null;
+let OVERDUE_MONTHS = 12;
+let apiOffline = false;
+let syncingPending = false;
+let photoPromise = null;
+let currentSheetPoint = null;
 
-// --- Hilfsfunktionen für Login/Token ---
+const $ = (id) => document.getElementById(id);
+
+// --- Hilfsfunktionen für Session/Token ---
+const SESSION_KEYS = ['token', 'role', 'username', 'wehrname_cache', 'home_cache', 'settings_cache', 'categories_cache'];
 function getToken() { return localStorage.getItem('token'); }
 function setSession(token, role, username) {
   localStorage.setItem('token', token);
   localStorage.setItem('role', role);
   localStorage.setItem('username', username);
 }
-function clearSession() { localStorage.clear(); }
+function clearSession() {
+  SESSION_KEYS.forEach((key) => localStorage.removeItem(key));
+}
+function readJson(key) {
+  try {
+    const value = JSON.parse(localStorage.getItem(key));
+    return value && typeof value === 'object' ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+class ApiError extends Error {
+  constructor(message, status) {
+    super(message);
+    this.status = status;
+  }
+}
 
 async function api(path, options = {}) {
-  const res = await fetch(path, {
-    ...options,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(getToken() ? { Authorization: 'Bearer ' + getToken() } : {}),
-      ...(options.headers || {}),
-    },
-  });
-  if (res.status === 401) {
+  const { authRedirect = true, ...fetchOptions } = options;
+  let res;
+  try {
+    res = await fetch(path, {
+      ...fetchOptions,
+      headers: {
+        'Content-Type': 'application/json',
+        ...(getToken() ? { Authorization: 'Bearer ' + getToken() } : {}),
+        ...(fetchOptions.headers || {}),
+      },
+    });
+  } catch {
+    throw new ApiError('Keine Verbindung zum Server. Bitte Netz prüfen.', 0);
+  }
+  if (res.status === 401 && authRedirect) {
     clearSession();
+    clearApiCache();
     showLogin();
-    throw new Error('Sitzung abgelaufen');
+    throw new ApiError('Sitzung abgelaufen – bitte neu anmelden.', 401);
+  }
+  let body = null;
+  const contentType = res.headers.get('content-type') || '';
+  if (contentType.includes('application/json')) {
+    body = await res.json().catch(() => null);
   }
   if (!res.ok) {
-    const body = await res.json().catch(() => ({}));
-    throw new Error(body.error || ('Serverfehler (Status ' + res.status + ')'));
+    throw new ApiError((body && body.error) || `Serverfehler (Status ${res.status})`, res.status);
   }
-  return res.status === 204 ? null : res.json();
+  return body;
+}
+
+async function clearApiCache() {
+  try {
+    if ('caches' in window) {
+      const keys = await caches.keys();
+      await Promise.all(keys.filter((k) => k.startsWith('kataster-api')).map((k) => caches.delete(k)));
+    }
+    if (navigator.serviceWorker && navigator.serviceWorker.controller) {
+      navigator.serviceWorker.controller.postMessage({ type: 'CLEAR_API_CACHE' });
+    }
+  } catch { /* Cache-Bereinigung darf Logout nie blockieren */ }
+}
+
+// --- Toast (nicht blockierende Rückmeldung) ---
+function showToast(message, type = 'info', duration = 3800) {
+  const region = $('toast-region');
+  if (!region) return;
+  const el = document.createElement('div');
+  el.className = 'toast ' + type;
+  el.textContent = message;
+  region.appendChild(el);
+  requestAnimationFrame(() => el.classList.add('show'));
+  setTimeout(() => {
+    el.classList.remove('show');
+    setTimeout(() => el.remove(), 250);
+  }, duration);
+}
+
+function escapeHtml(str) {
+  const div = document.createElement('div');
+  div.textContent = str ?? '';
+  return div.innerHTML;
+}
+
+function parseDateLocal(value) {
+  if (!value) return null;
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(value));
+  if (!m) return null;
+  const date = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+function isOverdue(point) {
+  const checked = parseDateLocal(point.last_checked);
+  if (!checked) return true; // noch nie geprüft
+  const limit = new Date();
+  limit.setMonth(limit.getMonth() - OVERDUE_MONTHS);
+  return checked < limit;
 }
 
 // ============================================================
 // Login
 // ============================================================
 function showLogin() {
-  document.getElementById('login-screen').style.display = 'flex';
-  document.getElementById('main-screen').style.display = 'none';
+  cancelPlacement();
+  closeForm();
+  closeSheets();
+  $('login-screen').style.display = 'flex';
+  $('main-screen').style.display = 'none';
 }
 
 function showMain() {
-  document.getElementById('login-screen').style.display = 'none';
-  document.getElementById('main-screen').style.display = 'flex';
-  document.getElementById('wehr-title').textContent = localStorage.getItem('wehrname_cache') || 'Feuerwehr-Kataster';
-  api('/api/settings')
-    .then((s) => {
-      document.getElementById('wehr-title').textContent = s.wehrname;
-      localStorage.setItem('wehrname_cache', s.wehrname); // fürs nächste Mal, auch offline
-      if (s.overdue_months) OVERDUE_MONTHS = s.overdue_months;
-      // Startposition übernehmen und für kommende Besuche cachen
-      const lat = Number(s.home_lat);
-      const lng = Number(s.home_lng);
-      if (Number.isFinite(lat) && Number.isFinite(lng)) {
-        homeView = { lat, lng, radius: Number(s.home_radius) || null };
-        localStorage.setItem('home_cache', JSON.stringify(homeView));
-        // Provisional: schon hinspringen, solange noch keine Punkte geladen
-        // sind - kommen später doch welche, passt fitBounds den Ausschnitt an
-        if (!initialFitDone && map && !allPoints.length) {
-          map.setView([homeView.lat, homeView.lng], homeZoomFor(homeView));
-        }
-      }
-      renderPoints();
-      renderMobileList();
-    })
-    .catch(() => {});
-
-  api('/api/system-status')
-    .then((s) => {
-      const banner = document.getElementById('disk-warning');
-      if (s.warning && sessionStorage.getItem('disk-warning-dismissed') !== 'true') {
-        document.getElementById('disk-warning-percent').textContent = s.disk_percent ? ` (${s.disk_percent}% belegt)` : '';
-        banner.classList.add('show');
-      }
-    })
-    .catch(() => {});
+  $('login-screen').style.display = 'none';
+  $('main-screen').style.display = 'flex';
+  $('wehr-title').textContent = localStorage.getItem('wehrname_cache') || 'Feuerwehr-Kataster';
+  const cachedHome = readCachedHome();
+  if (cachedHome) homeView = cachedHome;
 
   initMapIfNeeded();
-  loadCategories().then(loadPoints);
+  updateConnectivityUI();
+  (async () => {
+    await Promise.allSettled([loadSettings(), loadCategories()]);
+    await refreshPending();
+    await loadPoints();
+  })();
+  loadSystemStatus();
 }
 
-document.getElementById('disk-warning-dismiss').addEventListener('click', () => {
-  document.getElementById('disk-warning').classList.remove('show');
+$('disk-warning-dismiss').addEventListener('click', () => {
+  $('disk-warning').classList.remove('show');
   sessionStorage.setItem('disk-warning-dismissed', 'true'); // erscheint bei nächster Anmeldung wieder
 });
 
-document.getElementById('login-form').addEventListener('submit', async (e) => {
+$('login-form').addEventListener('submit', async (e) => {
   e.preventDefault();
-  const username = document.getElementById('login-username').value.trim();
-  const password = document.getElementById('login-password').value;
-  const errorEl = document.getElementById('login-error');
+  const username = $('login-username').value.trim();
+  const password = $('login-password').value;
+  const errorEl = $('login-error');
+  const submit = $('login-submit');
   errorEl.textContent = '';
+  if (!username || !password) {
+    errorEl.textContent = 'Bitte Benutzername und Passwort eingeben.';
+    return;
+  }
+  submit.disabled = true;
+  submit.textContent = 'Melde an …';
   try {
     const data = await api('/api/auth/login', {
       method: 'POST',
       body: JSON.stringify({ username, password }),
+      authRedirect: false,
     });
+    await clearApiCache(); // keine Daten eines vorherigen Nutzers auf dem Gerät halten
     setSession(data.token, data.role, data.username);
+    $('login-password').value = '';
     showMain();
   } catch (err) {
-    errorEl.textContent = err.message;
+    errorEl.textContent = err.status === 0
+      ? 'Keine Verbindung zum Server. Bitte Netz prüfen und erneut versuchen.'
+      : err.message;
+  } finally {
+    submit.disabled = false;
+    submit.textContent = 'Anmelden';
   }
 });
 
 // ============================================================
 // Karte
 // ============================================================
-let homeView = null; // Startposition (Gerätehaus), kommt aus den Einstellungen
-
 function readCachedHome() {
-  try {
-    const cached = JSON.parse(localStorage.getItem('home_cache'));
-    if (cached && Number.isFinite(cached.lat) && Number.isFinite(cached.lng)) return cached;
-  } catch { /* kaputter Cache wird ignoriert */ }
-  return null;
+  const cached = readJson('home_cache');
+  if (!cached) return null;
+  const lat = Number(cached.lat);
+  const lng = Number(cached.lng);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) return null;
+  const radius = Number(cached.radius);
+  return { lat, lng, radius: Number.isFinite(radius) && radius > 0 ? radius : null };
 }
 
 // Zoomstufe, bei der der konfigurierte Umkreis auf die kleinere
@@ -145,9 +248,10 @@ function homeZoomFor(view) {
 // Erste Ansicht: mit Punkten aufs Punkt-Bild, ohne Punkte zum Gerätehaus
 function applyInitialView() {
   if (initialFitDone || !map) return;
-  if (allPoints.length) {
+  const points = displayPoints();
+  if (points.length) {
     initialFitDone = true;
-    const bounds = L.latLngBounds(allPoints.map((p) => [p.lat, p.lng]));
+    const bounds = L.latLngBounds(points.map((p) => [p.lat, p.lng]));
     map.fitBounds(bounds, { padding: [40, 40], maxZoom: 16 });
   } else if (homeView) {
     initialFitDone = true;
@@ -161,8 +265,7 @@ function initMapIfNeeded() {
   // Vom letzten Besuch bekannte Startposition sofort nutzen (auch offline),
   // statt erst mit der Deutschland-Übersicht zu starten. Überschrieben wird
   // das später durch den Punkt-Bildausschnitt, sobald Punkte geladen sind.
-  const cachedHome = readCachedHome();
-  if (cachedHome) map.setView([cachedHome.lat, cachedHome.lng], homeZoomFor(cachedHome));
+  if (homeView) map.setView([homeView.lat, homeView.lng], homeZoomFor(homeView));
 
   L.tileLayer('/tiles/{z}/{x}/{y}.png', {
     maxZoom: 19,
@@ -176,14 +279,14 @@ function initMapIfNeeded() {
       pendingClickLatLng = e.latlng;
       placeTempMarker(e.latlng);
       placementMode = false;
-      document.getElementById('placement-banner').classList.remove('show');
+      $('placement-banner').classList.remove('show');
       openForm(null); // Formular erscheint erst jetzt, mit bereits gesetzter Position
       return;
     }
-    if (document.getElementById('form-overlay').classList.contains('open')) {
+    if ($('form-overlay').classList.contains('open')) {
       pendingClickLatLng = e.latlng;
       placeTempMarker(e.latlng);
-      document.getElementById('form-coords').textContent =
+      $('form-coords').textContent =
         e.latlng.lat.toFixed(5) + ', ' + e.latlng.lng.toFixed(5);
     }
   });
@@ -195,35 +298,27 @@ function placeTempMarker(latlng) {
   tempMarker.on('dragend', () => {
     const pos = tempMarker.getLatLng();
     pendingClickLatLng = pos;
-    document.getElementById('form-coords').textContent = pos.lat.toFixed(5) + ', ' + pos.lng.toFixed(5);
+    $('form-coords').textContent = pos.lat.toFixed(5) + ', ' + pos.lng.toFixed(5);
   });
 }
 
 function clearTempMarker() {
-  if (tempMarker) { map.removeLayer(tempMarker); tempMarker = null; }
+  if (tempMarker && map) { map.removeLayer(tempMarker); tempMarker = null; }
 }
 
-let OVERDUE_MONTHS = 12; // Vorgabe, wird beim Laden durch den Wert aus den Einstellungen ersetzt
-
-function isOverdue(point) {
-  if (!point.last_checked) return true; // noch nie geprüft
-  const checked = new Date(point.last_checked);
-  const limit = new Date();
-  limit.setMonth(limit.getMonth() - OVERDUE_MONTHS);
-  return checked < limit;
-}
-
-function pinIcon(colorKey, selected, overdue) {
+function pinIcon(colorKey, selected, overdue, pending) {
   const c = COLORS[colorKey] || COLORS.gray;
   const size = selected ? 30 : 22;
   const warningDot = overdue
     ? `<div style="position:absolute; top:-2px; right:-2px; width:10px; height:10px; border-radius:50%;
                    background:#993C1D; border:1.5px solid white;"></div>`
     : '';
+  const pendingRing = pending ? 'border:2px dashed #2F7BC4;' : '';
   const html = `
     <div style="position:relative; width:${size}px; height:${size}px;">
       <div style="width:${size}px;height:${size}px;border-radius:50%;
-                  background:${c.marker}; border:2px solid ${c.dark};
+                  background:${pending ? '#9a9992' : c.marker}; border:2px solid ${pending ? '#ffffff' : c.dark};
+                  ${pendingRing}
                   display:flex;align-items:center;justify-content:center;
                   box-shadow:0 1px 3px rgba(0,0,0,0.35);">
       </div>
@@ -232,86 +327,306 @@ function pinIcon(colorKey, selected, overdue) {
   return L.divIcon({ html, className: '', iconSize: [size, size], iconAnchor: [size / 2, size / 2] });
 }
 
-async function loadCategories() {
-  categories = await api('/api/categories');
-  const select = document.getElementById('f-category');
+// ============================================================
+// Kategorien / Einstellungen / Daten
+// ============================================================
+function populateCategorySelect() {
+  const select = $('f-category');
+  if (!categories.length) {
+    select.innerHTML = '<option value="">Keine Kategorien verfügbar</option>';
+    return;
+  }
   select.innerHTML = categories
-    .map((c) => `<option value="${c.id}" data-color="${c.color}">${c.label}</option>`)
+    .map((c) => `<option value="${Number(c.id)}">${escapeHtml(c.label)}</option>`)
     .join('');
 }
 
-let allPoints = [];
+async function loadCategories() {
+  try {
+    categories = await api('/api/categories');
+    localStorage.setItem('categories_cache', JSON.stringify(categories));
+  } catch {
+    const cached = readJson('categories_cache');
+    categories = Array.isArray(cached) ? cached : [];
+  }
+  populateCategorySelect();
+}
+
+function parseHomeFromSettings(s) {
+  if (!s || s.home_lat == null || s.home_lng == null || s.home_lat === '' || s.home_lng === '') return null;
+  const lat = Number(s.home_lat);
+  const lng = Number(s.home_lng);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) return null;
+  const radius = Number(s.home_radius);
+  return { lat, lng, radius: Number.isFinite(radius) && radius > 0 ? radius : null };
+}
+
+function applySettings(s) {
+  if (!s) return;
+  if (s.wehrname) {
+    $('wehr-title').textContent = s.wehrname;
+    localStorage.setItem('wehrname_cache', s.wehrname);
+  }
+  if (Number(s.overdue_months) > 0) OVERDUE_MONTHS = Number(s.overdue_months);
+  const home = parseHomeFromSettings(s);
+  if (home) {
+    homeView = home;
+    localStorage.setItem('home_cache', JSON.stringify(home));
+    if (!initialFitDone && map && !displayPoints().length) {
+      map.setView([home.lat, home.lng], homeZoomFor(home));
+    }
+  }
+  if (allPoints.length || pendingPoints.length) renderAll();
+}
+
+async function loadSettings() {
+  try {
+    const s = await api('/api/settings');
+    localStorage.setItem('settings_cache', JSON.stringify(s));
+    applySettings(s);
+  } catch {
+    const cached = readJson('settings_cache');
+    if (cached) applySettings(cached);
+  }
+}
+
+async function loadSystemStatus() {
+  try {
+    const s = await api('/api/system-status');
+    const banner = $('disk-warning');
+    if (s.warning && sessionStorage.getItem('disk-warning-dismissed') !== 'true') {
+      $('disk-warning-percent').textContent = s.disk_percent ? ` (${s.disk_percent}% belegt)` : '';
+      banner.classList.add('show');
+    }
+  } catch { /* Status ist optional */ }
+}
+
+// --- Offline-Warteschlange in den Anzeigedaten berücksichtigen ---
+function normalizePending(item) {
+  if (item && item.op) return item;
+  // Altes Warteschlangen-Format (flacher Punkt) bleibt übertragbar
+  const { localId, ...data } = item || {};
+  return { localId, op: 'create', data, queuedAt: Date.now() };
+}
+
+function pendingCreateToPoint(item) {
+  const c = categories.find((cat) => Number(cat.id) === Number(item.data.category_id));
+  return {
+    ...item.data,
+    id: 'pending-' + item.localId,
+    category_label: c ? c.label : 'Unbekannt',
+    category_color: c ? c.color : 'gray',
+    _pending: true,
+    _pendingError: item.error || null,
+  };
+}
+
+function displayPoints() {
+  const updates = new Map();
+  const creates = [];
+  for (const item of pendingPoints) {
+    if (item.op === 'update' && item.pointId != null) updates.set(Number(item.pointId), item);
+    else creates.push(pendingCreateToPoint(item));
+  }
+  const base = allPoints.map((p) => {
+    if (!updates.has(p.id)) return p;
+    const item = updates.get(p.id);
+    return { ...p, ...item.data, _pending: true, _pendingError: item.error || null };
+  });
+  return [...base, ...creates];
+}
+
+function matchesFilter(p) {
+  if (!CHIP_COLORS.includes(p.category_color)) return true; // unbekannte Farbe immer zeigen
+  return activeColors.has(p.category_color);
+}
+
+function setMapLoading(show) {
+  const el = $('map-loading');
+  if (el) el.hidden = !show;
+}
 
 async function loadPoints() {
+  setMapLoading(true);
   try {
     allPoints = await api('/api/points');
-    document.getElementById('offline-badge').classList.remove('show');
+    apiOffline = false;
   } catch (err) {
-    document.getElementById('offline-badge').classList.add('show');
-    // Bereits geladene / vom Service Worker gecachte Daten bleiben in allPoints erhalten
+    if (err.status === 0) apiOffline = true;
+    // Bereits geladene bzw. vom Service Worker gecachte Daten bleiben erhalten
   }
-  renderPoints();
-  renderMobileList();
-
+  await refreshPending();
+  setMapLoading(false);
+  renderAll();
   applyInitialView();
 }
 
-function escapeHtml(str) {
-  const div = document.createElement('div');
-  div.textContent = str ?? '';
-  return div.innerHTML;
+function renderAll() {
+  renderMarkers();
+  renderList();
+  updateFilterUI();
+  updateConnectivityUI();
 }
 
-function renderPoints() {
+function renderMarkers() {
+  if (!markersLayer) return;
   markersLayer.clearLayers();
-  allPoints
-    .filter((p) => p.id !== editingPointId)
+  displayPoints()
+    .filter((p) => p.id !== editingPointId && matchesFilter(p))
     .forEach((p) => {
-      const marker = L.marker([p.lat, p.lng], { icon: pinIcon(p.category_color, false, isOverdue(p)) });
-      marker.on('click', () => openSheet(p));
+      const marker = L.marker([p.lat, p.lng], {
+        icon: pinIcon(p.category_color, false, !p._pending && isOverdue(p), p._pending),
+        // Während der Platzierung nicht interaktiv: der Kartenklick soll auch
+        // dann ankommen, wenn ein bestehender Marker darunter liegt.
+        interactive: !placementMode,
+      });
+      if (p._pending) {
+        marker.on('click', () => {
+          if (p._pendingError) showToast('Nicht übertragen: ' + p._pendingError, 'error');
+          else showToast('Wird übertragen, sobald Verbindung besteht.');
+        });
+      } else {
+        marker.on('click', () => openSheet(p));
+      }
       marker.addTo(markersLayer);
     });
 }
 
-function renderMobileList() {
-  const container = document.getElementById('mobile-point-list');
-  if (!container) return;
+// ============================================================
+// Filter-Chips
+// ============================================================
+function updateFilterUI() {
+  const points = displayPoints();
+  const counts = { teal: 0, coral: 0, gray: 0 };
+  for (const p of points) {
+    if (counts[p.category_color] != null) counts[p.category_color]++;
+  }
+  document.querySelectorAll('.chip').forEach((chip) => {
+    const color = chip.dataset.color;
+    if (color === 'all') {
+      const allActive = CHIP_COLORS.every((c) => activeColors.has(c));
+      chip.classList.toggle('active', allActive);
+      chip.setAttribute('aria-pressed', String(allActive));
+      return;
+    }
+    const on = activeColors.has(color);
+    chip.classList.toggle('active', on);
+    chip.setAttribute('aria-pressed', String(on));
+    const countEl = chip.querySelector('.chip-count');
+    if (countEl) countEl.textContent = counts[color] ? String(counts[color]) : '';
+  });
+}
 
-  if (!allPoints.length) {
-    container.innerHTML = '<div id="list-empty">Noch keine Punkte erfasst.</div>';
+document.querySelectorAll('.chip').forEach((chip) => {
+  chip.addEventListener('click', () => {
+    const color = chip.dataset.color;
+    if (color === 'all') {
+      activeColors = new Set(CHIP_COLORS);
+    } else if (activeColors.has(color)) {
+      activeColors.delete(color);
+    } else {
+      activeColors.add(color);
+    }
+    renderAll();
+    if (activeColors.size === 0) {
+      showToast('Alle Kategorien sind ausgeblendet – tippe auf „Alle“, um sie wieder zu sehen.');
+    }
+  });
+});
+
+// ============================================================
+// Listenansicht
+// ============================================================
+$('list-search').addEventListener('input', () => renderList());
+
+function renderList() {
+  const container = $('mobile-point-list');
+  if (!container) return;
+  const q = ($('list-search').value || '').trim().toLowerCase();
+  let points = displayPoints().filter(matchesFilter);
+  if (q) {
+    points = points.filter((p) =>
+      ((p.name || '') + ' ' + (p.category_label || '')).toLowerCase().includes(q)
+    );
+  }
+
+  if (!points.length) {
+    const hasAny = displayPoints().length > 0;
+    container.innerHTML = hasAny
+      ? `<div class="empty-state">
+           <h3>Keine Punkte gefunden</h3>
+           <p>Passe die Suche oder die Filter oben an.</p>
+           <button type="button" class="btn-secondary" id="list-reset">Suche und Filter zurücksetzen</button>
+         </div>`
+      : `<div class="empty-state">
+           <h3>Noch keine Punkte erfasst</h3>
+           <p>Nehme Löschteiche, Hydranten und andere Einsatzpunkte direkt auf der Karte auf – damit das Wissen der Wehr erhalten bleibt.</p>
+           <button type="button" class="btn-primary" id="list-add-first">Ersten Punkt auf der Karte anlegen</button>
+         </div>`;
+    const reset = $('list-reset');
+    if (reset) reset.addEventListener('click', () => {
+      $('list-search').value = '';
+      activeColors = new Set(CHIP_COLORS);
+      renderAll();
+    });
+    const addFirst = $('list-add-first');
+    if (addFirst) addFirst.addEventListener('click', startPlacement);
     return;
   }
 
-  container.innerHTML = allPoints
-    .map(
-      (p) => `
-      <div class="mobile-point-row" data-id="${p.id}">
-        <span class="dot ${p.category_color}"></span>
-        <div class="info">
-          <div class="name">${escapeHtml(p.name)}</div>
-          <div class="meta">${escapeHtml(p.category_label)}${p.capacity_liters ? ' · ' + Number(p.capacity_liters).toLocaleString('de-DE') + ' L' : ''}</div>
-        </div>
-        ${isOverdue(p) ? '<span class="overdue-badge" title="Prüfung überfällig">⚠️</span>' : ''}
-      </div>`
-    )
+  container.innerHTML = points
+    .map((p) => {
+      const meta = [
+        escapeHtml(p.category_label || ''),
+        p.capacity_liters != null ? Number(p.capacity_liters).toLocaleString('de-DE') + ' L' : '',
+        p._pending ? 'wird übertragen' : '',
+      ].filter(Boolean).join(' · ');
+      const badge = p._pending
+        ? (p._pendingError
+            ? `<span class="pending-badge" title="Übertragung abgelehnt: ${escapeHtml(p._pendingError)}">⚠️</span>`
+            : '<span class="pending-badge" title="Wartet auf Übertragung">⏳</span>')
+        : (isOverdue(p) ? '<span class="overdue-badge" title="Prüfung überfällig">⚠️</span>' : '');
+      return `
+        <div class="mobile-point-row ${p._pending ? 'pending' : ''}" data-id="${escapeHtml(String(p.id))}"
+             ${p._pending ? '' : 'role="button" tabindex="0"'}>
+          <span class="dot ${escapeHtml(p.category_color || 'gray')}"></span>
+          <div class="info">
+            <div class="name">${escapeHtml(p.name)}</div>
+            <div class="meta">${meta}</div>
+          </div>
+          ${badge}
+        </div>`;
+    })
     .join('');
 
   container.querySelectorAll('.mobile-point-row').forEach((row) => {
-    row.addEventListener('click', () => {
-      const point = allPoints.find((p) => p.id === Number(row.dataset.id));
-      if (!point) return;
-      jumpToPoint(point);
+    const id = row.dataset.id;
+    const point = displayPoints().find((p) => String(p.id) === id);
+    if (!point) return;
+    if (point._pending) {
+      const showPendingInfo = () => {
+        if (point._pendingError) showToast('Nicht übertragen: ' + point._pendingError, 'error');
+        else showToast('Wird übertragen, sobald Verbindung besteht.');
+      };
+      row.addEventListener('click', showPendingInfo);
+      return;
+    }
+    row.addEventListener('click', () => jumpToPoint(point));
+    row.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        jumpToPoint(point);
+      }
     });
   });
 }
 
 // ============================================================
-// Sprung zu einem Punkt (aus Liste oder Filter-Chips):
-// öffnet die Detailkarte UND verschiebt die Kartenansicht so,
-// dass der Marker nicht unter der Detailkarte verschwindet
+// Sprung zu einem Punkt (aus Liste): Detailkarte öffnen und Karte so
+// verschieben, dass der Marker nicht unter der Detailkarte verschwindet
 // ============================================================
 function jumpToPoint(point, zoom = 17) {
-  document.querySelector('.nav-btn[data-view="map"]').click();
+  switchView('map');
   if (map) map.invalidateSize(); // Karte kam evtl. gerade aus display:none
   openSheet(point);
   panMarkerIntoView(point, zoom);
@@ -319,12 +634,12 @@ function jumpToPoint(point, zoom = 17) {
 
 function panMarkerIntoView(latlng, zoom) {
   if (!map) return;
-  const sheetEl = document.getElementById('sheet');
+  const sheetEl = $('sheet');
   if (!sheetEl.classList.contains('open')) return;
   // Gemessen wird am Karten-Container (nicht am Fenster): die Karte liegt
   // unter Topbar/Chips bzw. neben dem Seitenpanel, ihr Zentrum ist also
   // nicht die Fenstermitte.
-  const mapRect = document.getElementById('map').getBoundingClientRect();
+  const mapRect = $('map').getBoundingClientRect();
   const desktop = window.matchMedia('(min-width: 900px)').matches;
   const target = map.project(latlng, zoom);
   let adjusted = target;
@@ -343,79 +658,77 @@ function panMarkerIntoView(latlng, zoom) {
   map.setView(map.unproject(adjusted, zoom), zoom);
 }
 
-document.querySelectorAll('.chip').forEach((chip) => {
-  chip.addEventListener('click', () => {
-    const color = chip.dataset.color;
-    const matches = allPoints.filter((p) => p.category_color === color);
-    if (!matches.length) {
-      alert('Für diese Kategorie sind noch keine Punkte erfasst.');
-      return;
-    }
-    categoryCursor[color] = (categoryCursor[color] + 1) % matches.length;
-    const point = matches[categoryCursor[color]];
+// ============================================================
+// Ansichtswechsel (Karte / Liste / Mehr)
+// ============================================================
+function switchView(view) {
+  if (view !== 'map') {
+    cancelPlacement();
+  }
+  closeSheets();
+  closeForm();
 
-    jumpToPoint(point);
+  document.querySelectorAll('.nav-btn').forEach((b) => {
+    const active = b.dataset.view === view;
+    b.classList.toggle('active', active);
+    b.setAttribute('aria-pressed', String(active));
   });
-});
+  $('view-map').classList.toggle('active', view === 'map');
+  $('view-list').classList.toggle('active', view === 'list');
+  $('view-settings').classList.toggle('active', view === 'settings');
+  $('filters').hidden = view === 'settings';
 
-// ============================================================
-// Bottom-Navigation (Karte / Liste)
-// ============================================================
+  if (view === 'list') {
+    renderList();
+  } else if (view === 'settings') {
+    loadSettingsView();
+  } else if (map) {
+    // Leaflet braucht nach dem Wiedereinblenden einen Hinweis zur tatsächlichen Größe
+    setTimeout(() => map.invalidateSize(), 50);
+  }
+}
+
 document.querySelectorAll('.nav-btn').forEach((btn) => {
-  btn.addEventListener('click', () => {
-    // Offene Fenster schließen, damit der Tab-Wechsel immer zu einer sauberen Ansicht führt
-    document.getElementById('sheet').classList.remove('open');
-    document.getElementById('history-overlay').classList.remove('open');
-    document.getElementById('photo-lightbox').classList.remove('open');
-    if (document.getElementById('form-overlay').classList.contains('open')) {
-      document.getElementById('form-overlay').classList.remove('open');
-      clearTempMarker();
-      editingPointId = null;
-      renderPoints();
-    }
-
-    document.querySelectorAll('.nav-btn').forEach((b) => b.classList.remove('active'));
-    btn.classList.add('active');
-    const view = btn.dataset.view;
-    document.getElementById('view-map').classList.toggle('active', view === 'map');
-    document.getElementById('view-list').classList.toggle('active', view === 'list');
-    document.getElementById('view-settings').classList.toggle('active', view === 'settings');
-    if (view === 'list') {
-      renderMobileList();
-    } else if (view === 'settings') {
-      loadSettingsView();
-    } else if (map) {
-      // Leaflet braucht nach dem Wiedereinblenden einen Hinweis zur tatsächlichen Größe
-      setTimeout(() => map.invalidateSize(), 50);
-    }
-  });
+  btn.addEventListener('click', () => switchView(btn.dataset.view));
 });
+
+function closeSheets() {
+  $('sheet').classList.remove('open');
+  $('history-overlay').classList.remove('open');
+  $('photo-lightbox').classList.remove('open');
+}
 
 // ============================================================
 // Detail-Sheet
 // ============================================================
-let currentSheetPoint = null;
-
 function openSheet(p) {
-  if (document.getElementById('form-overlay').classList.contains('open')) {
-    document.getElementById('form-overlay').classList.remove('open');
-    clearTempMarker();
-    editingPointId = null;
-    renderPoints();
+  if ($('form-overlay').classList.contains('open')) {
+    closeForm();
   }
-
   currentSheetPoint = p;
-  document.getElementById('sheet-title').textContent = p.name;
-  document.getElementById('sheet-subtitle').textContent =
-    (p.category_label || '') + (p.capacity_liters ? ' · ca. ' + Number(p.capacity_liters).toLocaleString('de-DE') + ' Liter' : '');
-  document.getElementById('sheet-access').textContent = p.accessibility || '–';
-  document.getElementById('sheet-condition').textContent = p.condition_note || '–';
-  document.getElementById('sheet-owner').textContent = p.owner_name || '–';
-  document.getElementById('sheet-checked').textContent = p.last_checked
+  $('sheet-title').textContent = p.name;
+  $('sheet-subtitle').textContent =
+    (p.category_label || '') + (p.capacity_liters != null ? ' · ca. ' + Number(p.capacity_liters).toLocaleString('de-DE') + ' Liter' : '');
+  $('sheet-access').textContent = p.accessibility || '–';
+  $('sheet-condition').textContent = p.condition_note || '–';
+  $('sheet-owner').textContent = p.owner_name || '–';
+  const phoneEl = $('sheet-phone');
+  if (p.owner_phone) {
+    phoneEl.textContent = p.owner_phone;
+    const dial = String(p.owner_phone).replace(/[^\d+]/g, '');
+    if (dial) phoneEl.href = 'tel:' + dial;
+    else phoneEl.removeAttribute('href');
+  } else {
+    phoneEl.textContent = '–';
+    phoneEl.removeAttribute('href');
+  }
+  $('sheet-key').textContent = p.key_deposit_note || '–';
+  $('sheet-checked').textContent = p.last_checked
     ? new Date(p.last_checked).toLocaleDateString('de-DE')
     : '–';
 
-  const photoEl = document.getElementById('sheet-photo');
+  const photoEl = $('sheet-photo');
+  photoEl.onerror = () => { photoEl.style.display = 'none'; };
   if (p.photo_url) {
     // Fotos sind geschützt (siehe Backend /uploads) - <img> kann keine Header
     // senden, daher geht das Token als URL-Parameter mit
@@ -423,59 +736,103 @@ function openSheet(p) {
     photoEl.style.display = 'block';
   } else {
     photoEl.style.display = 'none';
+    photoEl.removeAttribute('src');
   }
 
-  document.getElementById('sheet-overdue-warning').style.display = isOverdue(p) ? 'block' : 'none';
+  $('sheet-overdue-warning').style.display = isOverdue(p) ? 'block' : 'none';
+  $('sheet-edit').style.display = p._pending ? 'none' : '';
+  $('sheet-history').style.display = p._pending ? 'none' : '';
+  $('sheet-route').style.display = p._pending ? 'none' : '';
 
-  document.getElementById('sheet').classList.add('open');
-  document.getElementById('sheet').scrollTop = 0;
+  $('sheet').classList.add('open');
+  $('sheet').scrollTop = 0;
 }
 
-document.getElementById('sheet-close').addEventListener('click', () => {
-  document.getElementById('sheet').classList.remove('open');
+$('sheet-close').addEventListener('click', () => {
+  $('sheet').classList.remove('open');
 });
 
-document.getElementById('sheet-photo').addEventListener('click', () => {
-  const src = document.getElementById('sheet-photo').src;
+$('sheet-photo').addEventListener('click', () => {
+  const src = $('sheet-photo').src;
   if (!src) return;
-  document.getElementById('photo-lightbox-img').src = src;
-  document.getElementById('photo-lightbox').classList.add('open');
+  $('photo-lightbox-img').src = src;
+  $('photo-lightbox').classList.add('open');
 });
-document.getElementById('photo-lightbox-close').addEventListener('click', () => {
-  document.getElementById('photo-lightbox').classList.remove('open');
+$('photo-lightbox-close').addEventListener('click', () => {
+  $('photo-lightbox').classList.remove('open');
 });
-document.getElementById('photo-lightbox').addEventListener('click', (e) => {
-  if (e.target.id === 'photo-lightbox') document.getElementById('photo-lightbox').classList.remove('open');
-});
-
-document.getElementById('sheet-route').addEventListener('click', () => {
-  if (!currentSheetPoint) return;
-  const url = `https://www.google.com/maps/dir/?api=1&destination=${currentSheetPoint.lat},${currentSheetPoint.lng}`;
-  window.open(url, '_blank');
+$('photo-lightbox').addEventListener('click', (e) => {
+  if (e.target.id === 'photo-lightbox') $('photo-lightbox').classList.remove('open');
 });
 
-document.getElementById('sheet-edit').addEventListener('click', () => {
+async function copyCoordinates(point) {
+  const text = `${Number(point.lat).toFixed(6)}, ${Number(point.lng).toFixed(6)}`;
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast('Koordinaten kopiert: ' + text, 'success');
+  } catch {
+    // Fallback für HTTP/ältere Browser ohne Clipboard-API
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand('copy');
+      showToast('Koordinaten kopiert: ' + text, 'success');
+    } catch {
+      showToast('Koordinaten: ' + text);
+    }
+    ta.remove();
+  }
+}
+
+$('sheet-route').addEventListener('click', () => {
   if (!currentSheetPoint) return;
-  openForm(currentSheetPoint);
-  document.getElementById('sheet').classList.remove('open');
+  const p = currentSheetPoint;
+  const isTouch = navigator.maxTouchPoints > 0;
+  if (isTouch) {
+    // Öffnet die installierte Karten-App des Geräts – kein externer Aufruf im Browser
+    window.location.href = `geo:${p.lat},${p.lng}?q=${p.lat},${p.lng}(${encodeURIComponent(p.name || 'Ziel')})`;
+    showToast('Falls keine Karten-App installiert ist: Koordinaten stehen in der Detailansicht.');
+  } else {
+    copyCoordinates(p);
+  }
+});
+
+$('sheet-edit').addEventListener('click', () => {
+  if (!currentSheetPoint) return;
+  const point = currentSheetPoint;
+  $('sheet').classList.remove('open');
+  openForm(point);
+  // Karte auf den Punkt zentrieren, damit der Marker sichtbar bleibt
+  if (map) map.setView([point.lat, point.lng], Math.max(map.getZoom(), 16));
 });
 
 // ============================================================
 // Änderungsverlauf
 // ============================================================
-const HISTORY_LABELS = {
-  created: 'Angelegt',
-  updated: 'Geändert',
-  deleted: 'Gelöscht',
-  photo_updated: 'Foto aktualisiert',
-};
+function summarizeHistory(e) {
+  if (e.change_type === 'updated' && e.old_data && e.new_data) {
+    const changed = [];
+    for (const key of Object.keys(FIELD_LABELS)) {
+      const before = e.old_data[key] ?? null;
+      const after = e.new_data[key] ?? null;
+      if (String(before) !== String(after)) changed.push(FIELD_LABELS[key]);
+    }
+    if (e.old_data.lat !== e.new_data.lat || e.old_data.lng !== e.new_data.lng) changed.push('Position');
+    if (changed.length) return 'Geändert: ' + [...new Set(changed)].join(', ');
+  }
+  if (e.change_type === 'restored' && e.new_data?.name) return escapeHtml(e.new_data.name);
+  return '';
+}
 
-document.getElementById('sheet-history').addEventListener('click', async () => {
+async function loadHistory() {
   if (!currentSheetPoint) return;
-  const listEl = document.getElementById('history-list');
+  const listEl = $('history-list');
   listEl.innerHTML = '<p class="hint">Lade Verlauf …</p>';
-  document.getElementById('history-overlay').classList.add('open');
-
   try {
     const entries = await api(`/api/points/${currentSheetPoint.id}/history`);
     if (!entries.length) {
@@ -486,21 +843,32 @@ document.getElementById('sheet-history').addEventListener('click', async () => {
       .map((e) => {
         const when = new Date(e.changed_at).toLocaleString('de-DE');
         const who = e.username ? escapeHtml(e.username) : 'Unbekannt';
-        const label = HISTORY_LABELS[e.change_type] || e.change_type;
+        const label = escapeHtml(HISTORY_LABELS[e.change_type] || e.change_type);
+        const summary = summarizeHistory(e);
         return `
           <div class="history-entry">
             <div class="type">${label}</div>
             <div class="meta">${when} · ${who}</div>
+            ${summary ? `<div class="detail">${summary}</div>` : ''}
           </div>`;
       })
       .join('');
   } catch (err) {
-    listEl.innerHTML = '<p class="hint">Verlauf konnte nicht geladen werden.</p>';
+    listEl.innerHTML = `<p class="hint">Verlauf konnte nicht geladen werden${err.status === 0 ? ' (keine Verbindung)' : ''}.</p>
+      <button type="button" class="btn-secondary" id="history-retry">Erneut versuchen</button>`;
+    const retry = $('history-retry');
+    if (retry) retry.addEventListener('click', loadHistory);
   }
+}
+
+$('sheet-history').addEventListener('click', () => {
+  if (!currentSheetPoint) return;
+  $('history-overlay').classList.add('open');
+  loadHistory();
 });
 
-document.getElementById('history-close').addEventListener('click', () => {
-  document.getElementById('history-overlay').classList.remove('open');
+$('history-close').addEventListener('click', () => {
+  $('history-overlay').classList.remove('open');
 });
 
 // ============================================================
@@ -510,39 +878,57 @@ function openForm(point) {
   editingPointId = point ? point.id : null;
   if (point) {
     pendingClickLatLng = { lat: point.lat, lng: point.lng };
-    renderPoints(); // blendet den bearbeiteten Punkt automatisch aus (editingPointId ist bereits gesetzt)
+    renderMarkers(); // blendet den bearbeiteten Punkt automatisch aus (editingPointId ist bereits gesetzt)
     placeTempMarker([point.lat, point.lng]);
   }
   // Wenn kein "point" übergeben wurde, bleibt eine bereits im Platzierungsschritt
   // gesetzte pendingClickLatLng erhalten statt überschrieben zu werden.
 
-  document.getElementById('form-title').textContent = point ? 'Punkt bearbeiten' : 'Neuen Punkt anlegen';
-  document.getElementById('form-coords').textContent = pendingClickLatLng
+  $('form-title').textContent = point ? 'Punkt bearbeiten' : 'Neuen Punkt anlegen';
+  $('form-coords').textContent = pendingClickLatLng
     ? pendingClickLatLng.lat.toFixed(5) + ', ' + pendingClickLatLng.lng.toFixed(5)
     : '– auf die Karte tippen –';
+  $('form-error').textContent = '';
+  $('form-save').disabled = false;
+  $('form-save').textContent = 'Speichern';
 
-  document.getElementById('f-name').value = point?.name || '';
-  document.getElementById('f-category').value = point?.category_id || (categories[0] && categories[0].id) || '';
-  document.getElementById('f-capacity').value = point?.capacity_liters ?? '';
-  document.getElementById('f-access').value = point?.accessibility || '';
-  document.getElementById('f-condition').value = point?.condition_note || '';
-  document.getElementById('f-owner').value = point?.owner_name || '';
-  document.getElementById('f-phone').value = point?.owner_phone || '';
-  document.getElementById('f-key').value = point?.key_deposit_note || '';
-  document.getElementById('f-checked').value = point?.last_checked ? point.last_checked.substring(0, 10) : '';
+  $('f-name').value = point?.name || '';
+  populateCategorySelect();
+  $('f-category').value = String(point?.category_id ?? (categories[0]?.id ?? ''));
+  $('f-capacity').value = point?.capacity_liters ?? '';
+  $('f-access').value = point?.accessibility || '';
+  $('f-condition').value = point?.condition_note || '';
+  $('f-owner').value = point?.owner_name || '';
+  $('f-phone').value = point?.owner_phone || '';
+  $('f-key').value = point?.key_deposit_note || '';
+  $('f-checked').value = point?.last_checked ? String(point.last_checked).substring(0, 10) : '';
 
-  document.getElementById('f-photo').value = '';
-  photoResizePromise = null;
-  const preview = document.getElementById('f-photo-preview');
+  $('f-photo').value = '';
+  photoPromise = null;
+  const preview = $('f-photo-preview');
+  preview.onerror = () => { preview.style.display = 'none'; };
   if (point?.photo_url) {
     preview.src = point.photo_url + '?token=' + encodeURIComponent(getToken());
     preview.style.display = 'block';
   } else {
     preview.style.display = 'none';
+    preview.removeAttribute('src');
   }
 
-  document.getElementById('form-overlay').classList.add('open');
-  document.getElementById('point-form').scrollTop = 0;
+  $('form-overlay').classList.add('open');
+  $('point-form').scrollTop = 0;
+}
+
+function closeForm() {
+  const overlay = $('form-overlay');
+  if (!overlay) return;
+  overlay.classList.remove('open');
+  clearTempMarker();
+  editingPointId = null;
+  pendingClickLatLng = null;
+  placementMode = false;
+  $('placement-banner').classList.remove('show');
+  renderMarkers();
 }
 
 function resizeImageToDataUrl(file, maxDim = 1600, quality = 0.8) {
@@ -575,16 +961,14 @@ function resizeImageToDataUrl(file, maxDim = 1600, quality = 0.8) {
   });
 }
 
-let photoResizePromise = null;
-
-document.getElementById('f-photo').addEventListener('change', () => {
-  const file = document.getElementById('f-photo').files[0];
-  const preview = document.getElementById('f-photo-preview');
+$('f-photo').addEventListener('change', () => {
+  const file = $('f-photo').files[0];
+  const preview = $('f-photo-preview');
   if (!file) {
-    photoResizePromise = null;
+    photoPromise = null;
     return;
   }
-  photoResizePromise = resizeImageToDataUrl(file)
+  photoPromise = resizeImageToDataUrl(file)
     .then((dataUrl) => {
       preview.src = dataUrl;
       preview.style.display = 'block';
@@ -594,91 +978,141 @@ document.getElementById('f-photo').addEventListener('change', () => {
       // Fehler hier einmal melden und die Warteschlange leeren - beim Speichern
       // auf das abgelehnte Bild warten zu wollen, würde sonst eine zweite,
       // verwirrende Fehlermeldung beim Foto-Upload auslösen.
-      alert('Foto konnte nicht gelesen werden, bitte ein anderes wählen.');
-      photoResizePromise = null;
-      document.getElementById('f-photo').value = '';
+      showToast('Foto konnte nicht gelesen werden – bitte ein anderes wählen.', 'error');
+      photoPromise = null;
+      $('f-photo').value = '';
     });
 });
 
-document.getElementById('fab-add').addEventListener('click', () => {
+function startPlacement() {
+  switchView('map');
   placementMode = true;
   editingPointId = null;
   pendingClickLatLng = null;
   clearTempMarker();
-  document.getElementById('placement-banner').classList.add('show');
-});
+  $('placement-banner').classList.add('show');
+  renderMarkers();
+}
 
-document.getElementById('placement-cancel').addEventListener('click', () => {
+function cancelPlacement() {
   placementMode = false;
-  document.getElementById('placement-banner').classList.remove('show');
-});
+  const banner = $('placement-banner');
+  if (banner) banner.classList.remove('show');
+  if (markersLayer) renderMarkers();
+}
 
-document.getElementById('form-cancel').addEventListener('click', () => {
-  document.getElementById('form-overlay').classList.remove('open');
-  clearTempMarker();
-  editingPointId = null;
-  renderPoints();
-});
+$('fab-add').addEventListener('click', startPlacement);
+$('placement-cancel').addEventListener('click', cancelPlacement);
+$('form-cancel').addEventListener('click', closeForm);
 
-document.getElementById('point-form').addEventListener('submit', async (e) => {
+async function uploadPhotoIfAny(pointId, photoFile) {
+  if (!photoFile) return;
+  try {
+    const base64 = photoPromise ? await photoPromise : null; // wartet auf die fertige Verkleinerung
+    if (!base64) return; // Bild konnte vorher nicht gelesen werden (Fehler wurde bereits gemeldet)
+    await api(`/api/points/${pointId}/photo`, { method: 'POST', body: JSON.stringify({ photo_base64: base64 }) });
+  } catch (err) {
+    showToast('Punkt gespeichert, aber Foto-Upload fehlgeschlagen: ' + (err?.message || 'Unbekannter Fehler'), 'error', 6000);
+  }
+}
+
+$('point-form').addEventListener('submit', async (e) => {
   e.preventDefault();
+  const errorEl = $('form-error');
+  const saveBtn = $('form-save');
+  if (saveBtn.disabled) return;
+  errorEl.textContent = '';
+
   if (!pendingClickLatLng) {
-    alert('Bitte zuerst eine Position auf der Karte antippen.');
+    errorEl.textContent = 'Bitte zuerst eine Position auf der Karte wählen.';
     return;
   }
-  const categorySelect = document.getElementById('f-category');
-  const payload = {
-    name: document.getElementById('f-name').value.trim(),
-    category_id: Number(categorySelect.value),
-    lat: pendingClickLatLng.lat,
-    lng: pendingClickLatLng.lng,
-    capacity_liters: document.getElementById('f-capacity').value === '' ? null : Number(document.getElementById('f-capacity').value),
-    accessibility: document.getElementById('f-access').value.trim() || null,
-    condition_note: document.getElementById('f-condition').value.trim() || null,
-    owner_name: document.getElementById('f-owner').value.trim() || null,
-    owner_phone: document.getElementById('f-phone').value.trim() || null,
-    key_deposit_note: document.getElementById('f-key').value.trim() || null,
-    last_checked: document.getElementById('f-checked').value || null,
-  };
-  const photoFile = document.getElementById('f-photo').files[0];
-
-  async function uploadPhotoIfAny(pointId) {
-    if (!photoFile || !navigator.onLine) return;
-    try {
-      const base64 = await photoResizePromise; // wartet auf die fertige Verkleinerung, egal wie schnell gespeichert wurde
-      if (!base64) return; // Bild konnte vorher nicht gelesen werden (Fehler wurde bereits gemeldet)
-      await api(`/api/points/${pointId}/photo`, { method: 'POST', body: JSON.stringify({ photo_base64: base64 }) });
-    } catch (err) {
-      alert('Punkt gespeichert, aber Foto-Upload ist fehlgeschlagen: ' + (err?.message || 'Unbekannter Fehler'));
+  const name = $('f-name').value.trim();
+  if (!name) {
+    errorEl.textContent = 'Bitte einen Namen angeben.';
+    $('f-name').focus();
+    return;
+  }
+  const categoryValue = $('f-category').value;
+  if (!categoryValue) {
+    errorEl.textContent = 'Bitte eine Kategorie wählen. Bitte Seite neu laden, falls keine Kategorien geladen werden konnten.';
+    return;
+  }
+  const capacityRaw = $('f-capacity').value.trim();
+  let capacity = null;
+  if (capacityRaw !== '') {
+    const n = Number(capacityRaw);
+    if (!Number.isInteger(n) || n < 0) {
+      errorEl.textContent = 'Fassungsvermögen muss eine ganze Zahl ≥ 0 sein.';
+      $('f-capacity').focus();
+      return;
     }
+    capacity = n;
   }
 
+  const payload = {
+    name,
+    category_id: Number(categoryValue),
+    lat: pendingClickLatLng.lat,
+    lng: pendingClickLatLng.lng,
+    capacity_liters: capacity,
+    accessibility: $('f-access').value.trim() || null,
+    condition_note: $('f-condition').value.trim() || null,
+    owner_name: $('f-owner').value.trim() || null,
+    owner_phone: $('f-phone').value.trim() || null,
+    key_deposit_note: $('f-key').value.trim() || null,
+    last_checked: $('f-checked').value || null,
+  };
+  const photoFile = $('f-photo').files[0];
+  const wasEditing = editingPointId;
+
+  saveBtn.disabled = true;
+  saveBtn.textContent = 'Speichere …';
   try {
+    if (!navigator.onLine) {
+      throw new ApiError('offline', 0);
+    }
     if (editingPointId) {
       await api('/api/points/' + editingPointId, { method: 'PUT', body: JSON.stringify(payload) });
-      await uploadPhotoIfAny(editingPointId);
-    } else if (navigator.onLine) {
+      await uploadPhotoIfAny(editingPointId, photoFile);
+      showToast('Änderungen gespeichert.', 'success');
+    } else {
       const created = await api('/api/points', { method: 'POST', body: JSON.stringify(payload) });
-      await uploadPhotoIfAny(created.id);
-    } else {
-      await queuePoint(payload);
-      alert('Kein Netz – der Punkt wurde lokal gespeichert und wird automatisch übertragen, sobald wieder Verbindung besteht.' +
-        (photoFile ? ' Das Foto muss nach der Übertragung separat ergänzt werden.' : ''));
+      await uploadPhotoIfAny(created.id, photoFile);
+      showToast('Punkt gespeichert.', 'success');
     }
-    document.getElementById('form-overlay').classList.remove('open');
-    clearTempMarker();
-    editingPointId = null;
-    loadPoints();
+    closeForm();
+    await loadPoints();
   } catch (err) {
-    if (!navigator.onLine) {
-      await queuePoint(payload);
-      alert('Kein Netz – der Punkt wurde lokal gespeichert und wird automatisch übertragen, sobald wieder Verbindung besteht.');
-      document.getElementById('form-overlay').classList.remove('open');
-      clearTempMarker();
-      editingPointId = null;
+    if (err.status === 0 || !navigator.onLine) {
+      // Offline (oder Server nicht erreichbar): Operation in die Warteschlange
+      try {
+        await queueOperation(
+          wasEditing
+            ? { op: 'update', pointId: wasEditing, data: payload }
+            : { op: 'create', data: payload }
+        );
+        closeForm();
+        await refreshPending();
+        renderAll();
+        showToast(
+          wasEditing
+            ? 'Offline – die Änderung wird übertragen, sobald wieder Verbindung besteht.'
+            : 'Offline gespeichert – wird übertragen, sobald wieder Verbindung besteht.'
+              + (photoFile ? ' Das Foto muss danach separat ergänzt werden.' : ''),
+          'info',
+          6000
+        );
+      } catch {
+        errorEl.textContent = 'Offline-Speicherung fehlgeschlagen. Bitte erneut versuchen.';
+      }
     } else {
-      alert('Fehler beim Speichern: ' + err.message);
+      // Server hat abgelehnt (z. B. ungültige Eingabe) – Formular bleibt mit Werten offen
+      errorEl.textContent = err.message;
     }
+  } finally {
+    saveBtn.disabled = false;
+    saveBtn.textContent = 'Speichern';
   }
 });
 
@@ -689,20 +1123,28 @@ function openQueueDb() {
   return new Promise((resolve, reject) => {
     const req = indexedDB.open('kataster-queue', 1);
     req.onupgradeneeded = () => {
-      req.result.createObjectStore('pending', { keyPath: 'localId' });
+      if (!req.result.objectStoreNames.contains('pending')) {
+        req.result.createObjectStore('pending', { keyPath: 'localId' });
+      }
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
   });
 }
 
-async function queuePoint(point) {
+async function queueOperation({ op, pointId = null, data }) {
   const db = await openQueueDb();
-  point.localId = Date.now() + '-' + Math.random().toString(36).slice(2);
+  const item = {
+    localId: Date.now() + '-' + Math.random().toString(36).slice(2),
+    op,
+    pointId,
+    data,
+    queuedAt: Date.now(),
+  };
   return new Promise((resolve, reject) => {
     const tx = db.transaction('pending', 'readwrite');
-    tx.objectStore('pending').put(point);
-    tx.oncomplete = () => resolve(point.localId);
+    tx.objectStore('pending').put(item);
+    tx.oncomplete = () => resolve(item.localId);
     tx.onerror = () => reject(tx.error);
   });
 }
@@ -727,100 +1169,213 @@ async function removePendingPoint(localId) {
   });
 }
 
-async function syncPendingPoints() {
-  const pending = await getPendingPoints();
-  for (const p of pending) {
-    const { localId, ...body } = p;
-    try {
-      await api('/api/points', { method: 'POST', body: JSON.stringify(body) });
-      await removePendingPoint(localId);
-    } catch (err) {
-      if (!navigator.onLine) break; // wirklich offline, später automatisch erneut versuchen
-
-      // Verbindung besteht, aber der Server hat abgelehnt (z.B. ungültige Daten) -
-      // nicht endlos im Hintergrund weiterversuchen, sondern den Nutzer informieren.
-      alert(
-        'Ein zwischengespeicherter Punkt ("' + (body.name || 'unbenannt') + '") konnte nicht übertragen werden: ' +
-        err.message + '\nEr bleibt in der Warteschlange auf diesem Gerät.'
-      );
-      break;
-    }
-  }
-  if (pending.length) loadPoints();
+async function markPendingError(localId, errorMessage) {
+  const db = await openQueueDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('pending', 'readwrite');
+    const store = tx.objectStore('pending');
+    const req = store.get(localId);
+    req.onsuccess = () => {
+      const item = req.result;
+      if (!item) return;
+      item.error = errorMessage;
+      store.put(item);
+    };
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
 }
 
-window.addEventListener('online', syncPendingPoints);
+async function refreshPending() {
+  try {
+    const items = await getPendingPoints();
+    pendingPoints = items.map(normalizePending);
+  } catch {
+    pendingPoints = [];
+  }
+  updateConnectivityUI();
+}
+
+function updateConnectivityUI() {
+  const badge = $('offline-badge');
+  if (!badge) return;
+  const creates = pendingPoints.filter((p) => p.op !== 'update').length;
+  const updates = pendingPoints.filter((p) => p.op === 'update').length;
+  const offline = !navigator.onLine || apiOffline;
+  let text = offline ? 'Offline – gespeicherte Daten' : '';
+  if (pendingPoints.length) {
+    const parts = [];
+    if (creates) parts.push(creates + (creates === 1 ? ' neuer Punkt' : ' neue Punkte'));
+    if (updates) parts.push(updates + (updates === 1 ? ' Änderung' : ' Änderungen'));
+    text = (text ? text + ' · ' : '') + parts.join(', ') + ' warten';
+  }
+  badge.textContent = text || 'Offline – gespeicherte Daten';
+  badge.classList.toggle('show', Boolean(text));
+}
+
+async function syncPendingPoints() {
+  if (syncingPending || !navigator.onLine) return;
+  syncingPending = true;
+  try {
+    const pending = (await getPendingPoints()).map(normalizePending);
+    for (const item of pending) {
+      try {
+        if (item.op === 'update') {
+          await api('/api/points/' + item.pointId, { method: 'PUT', body: JSON.stringify(item.data) });
+        } else {
+          await api('/api/points', { method: 'POST', body: JSON.stringify(item.data) });
+        }
+        await removePendingPoint(item.localId);
+      } catch (err) {
+        if (err.status === 0) break; // wirklich offline, später erneut versuchen
+        // Server hat abgelehnt (z. B. ungültige Daten): markieren, nicht endlos wiederholen
+        await markPendingError(item.localId, err.message).catch(() => {});
+        showToast(
+          'Ein zwischengespeicherter Eintrag ("' + (item.data?.name || 'unbenannt') + '") konnte nicht übertragen werden: ' + err.message,
+          'error',
+          7000
+        );
+        break;
+      }
+    }
+    await refreshPending();
+    if (pending.length) await loadPoints();
+  } finally {
+    syncingPending = false;
+  }
+}
+
+window.addEventListener('online', () => {
+  apiOffline = false;
+  updateConnectivityUI();
+  syncPendingPoints();
+});
+window.addEventListener('offline', updateConnectivityUI);
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && navigator.onLine) syncPendingPoints();
+});
 
 // ============================================================
 // Einstellungen
 // ============================================================
+let settingsCache = null;
+
 async function loadSettingsView() {
   const username = localStorage.getItem('username') || '–';
   const role = localStorage.getItem('role') === 'admin' ? 'Admin' : 'Gruppenführer';
-  document.getElementById('settings-whoami').textContent = `${username} (${role})`;
+  $('settings-whoami').textContent = `${username} (${role})`;
 
   const isAdmin = localStorage.getItem('role') === 'admin';
-  document.getElementById('wehrname-edit-btn').style.display = isAdmin ? 'inline-block' : 'none';
+  $('wehrname-edit-btn').style.display = isAdmin ? 'inline-block' : 'none';
+  $('wehrname-form').style.display = 'none';
+  $('password-error').textContent = '';
 
   try {
-    const settings = await api('/api/settings');
-    document.getElementById('wehrname-display').textContent = settings.wehrname;
-    document.getElementById('s-overdue-months').value = settings.overdue_months;
+    settingsCache = await api('/api/settings');
+    localStorage.setItem('settings_cache', JSON.stringify(settingsCache));
   } catch {
-    document.getElementById('wehrname-display').textContent = '–';
+    settingsCache = readJson('settings_cache');
+  }
+  if (settingsCache) {
+    $('wehrname-display').textContent = settingsCache.wehrname || '–';
+    $('s-wehrname').value = settingsCache.wehrname || '';
+    $('s-overdue-months').value = settingsCache.overdue_months || 12;
+  } else {
+    $('wehrname-display').textContent = '–';
   }
 }
 
-document.getElementById('wehrname-edit-btn').addEventListener('click', () => {
-  document.getElementById('s-wehrname').value = document.getElementById('wehrname-display').textContent;
-  document.getElementById('wehrname-form').style.display = 'flex';
+$('wehrname-edit-btn').addEventListener('click', () => {
+  $('wehrname-error').textContent = '';
+  $('wehrname-form').style.display = 'flex';
+  $('s-wehrname').focus();
 });
-document.getElementById('wehrname-cancel').addEventListener('click', () => {
-  document.getElementById('wehrname-form').style.display = 'none';
+$('wehrname-cancel').addEventListener('click', () => {
+  $('wehrname-form').style.display = 'none';
 });
-document.getElementById('wehrname-form').addEventListener('submit', async (e) => {
+$('wehrname-form').addEventListener('submit', async (e) => {
   e.preventDefault();
-  const wehrname = document.getElementById('s-wehrname').value.trim();
-  const overdue_months = Number(document.getElementById('s-overdue-months').value);
+  const errorEl = $('wehrname-error');
+  const saveBtn = $('wehrname-save');
+  if (saveBtn.disabled) return;
+  errorEl.textContent = '';
+  const wehrname = $('s-wehrname').value.trim();
+  const overdue_months = Number($('s-overdue-months').value);
+  if (!wehrname) { errorEl.textContent = 'Bitte einen Namen eingeben.'; return; }
+  if (!Number.isInteger(overdue_months) || overdue_months < 1 || overdue_months > 120) {
+    errorEl.textContent = 'Prüfintervall muss zwischen 1 und 120 Monaten liegen.';
+    return;
+  }
+  saveBtn.disabled = true;
+  saveBtn.textContent = 'Speichere …';
   try {
     await api('/api/settings', { method: 'PUT', body: JSON.stringify({ wehrname, overdue_months }) });
-    document.getElementById('wehrname-display').textContent = wehrname;
-    document.getElementById('wehrname-form').style.display = 'none';
-    document.getElementById('wehr-title').textContent = wehrname;
+    $('wehrname-display').textContent = wehrname;
+    $('wehrname-form').style.display = 'none';
+    $('wehr-title').textContent = wehrname;
     OVERDUE_MONTHS = overdue_months;
-    renderPoints();
-    renderMobileList();
+    localStorage.setItem('wehrname_cache', wehrname);
+    if (settingsCache) {
+      settingsCache.wehrname = wehrname;
+      settingsCache.overdue_months = overdue_months;
+      localStorage.setItem('settings_cache', JSON.stringify(settingsCache));
+    }
+    renderAll();
+    showToast('Einstellungen gespeichert.', 'success');
   } catch (err) {
-    alert('Fehler: ' + err.message);
+    errorEl.textContent = err.message;
+  } finally {
+    saveBtn.disabled = false;
+    saveBtn.textContent = 'Speichern';
   }
 });
 
-document.getElementById('password-form').addEventListener('submit', async (e) => {
+$('password-form').addEventListener('submit', async (e) => {
   e.preventDefault();
-  const errorEl = document.getElementById('password-error');
+  const errorEl = $('password-error');
+  const saveBtn = $('password-save');
+  if (saveBtn.disabled) return;
   errorEl.textContent = '';
-  const pw1 = document.getElementById('s-new-password').value;
-  const pw2 = document.getElementById('s-new-password-repeat').value;
+  const currentPassword = $('s-current-password').value;
+  const pw1 = $('s-new-password').value;
+  const pw2 = $('s-new-password-repeat').value;
+  if (!currentPassword) {
+    errorEl.textContent = 'Bitte das aktuelle Passwort eingeben.';
+    return;
+  }
   if (pw1 !== pw2) {
-    errorEl.textContent = 'Die Passwörter stimmen nicht überein.';
+    errorEl.textContent = 'Die neuen Passwörter stimmen nicht überein.';
     return;
   }
   if (pw1.length < 8) {
-    errorEl.textContent = 'Das Passwort muss mindestens 8 Zeichen haben.';
+    errorEl.textContent = 'Das neue Passwort muss mindestens 8 Zeichen haben.';
     return;
   }
+  if (pw1 === currentPassword) {
+    errorEl.textContent = 'Das neue Passwort muss sich vom aktuellen unterscheiden.';
+    return;
+  }
+  saveBtn.disabled = true;
+  saveBtn.textContent = 'Speichere …';
   try {
-    await api('/api/auth/change-password', { method: 'POST', body: JSON.stringify({ newPassword: pw1 }) });
-    document.getElementById('password-form').reset();
-    alert('Passwort wurde geändert.');
+    await api('/api/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify({ currentPassword, newPassword: pw1 }),
+    });
+    $('password-form').reset();
+    showToast('Passwort wurde geändert.', 'success');
   } catch (err) {
     errorEl.textContent = err.message;
+  } finally {
+    saveBtn.disabled = false;
+    saveBtn.textContent = 'Passwort ändern';
   }
 });
 
-document.getElementById('logout-btn').addEventListener('click', () => {
+$('logout-btn').addEventListener('click', () => {
   if (!confirm('Wirklich abmelden?')) return;
   clearSession();
+  clearApiCache();
   location.reload();
 });
 
@@ -829,14 +1384,16 @@ document.getElementById('logout-btn').addEventListener('click', () => {
 // ============================================================
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
-  if (document.getElementById('photo-lightbox').classList.contains('open')) {
-    document.getElementById('photo-lightbox').classList.remove('open');
-  } else if (document.getElementById('history-overlay').classList.contains('open')) {
-    document.getElementById('history-overlay').classList.remove('open');
-  } else if (document.getElementById('form-overlay').classList.contains('open')) {
-    document.getElementById('form-cancel').click();
-  } else if (document.getElementById('sheet').classList.contains('open')) {
-    document.getElementById('sheet').classList.remove('open');
+  if ($('photo-lightbox').classList.contains('open')) {
+    $('photo-lightbox').classList.remove('open');
+  } else if ($('history-overlay').classList.contains('open')) {
+    $('history-overlay').classList.remove('open');
+  } else if ($('form-overlay').classList.contains('open')) {
+    closeForm();
+  } else if ($('sheet').classList.contains('open')) {
+    $('sheet').classList.remove('open');
+  } else if (placementMode) {
+    cancelPlacement();
   }
 });
 
@@ -854,7 +1411,7 @@ if (navigator.onLine) syncPendingPoints();
 // Service Worker registrieren (nur über HTTPS bzw. localhost verfügbar)
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
-    navigator.serviceWorker.register('service-worker.js').catch((err) =>
+    navigator.serviceWorker.register('/service-worker.js').catch((err) =>
       console.warn('Service Worker konnte nicht registriert werden:', err)
     );
   });
@@ -875,11 +1432,11 @@ if (window.visualViewport) {
     // Fläche bei eingeblendeter Tastatur (visualViewport) respektiert werden.
     // Von beiden Werten gilt immer der kleinere, sonst wird die Kopfzeile
     // des Formulars/Sheets oben hinter der Topbar abgeschnitten.
-    const viewMap = document.getElementById('view-map');
+    const viewMap = $('view-map');
     const containerPx = viewMap ? viewMap.clientHeight : window.innerHeight;
     const availablePx = Math.round(Math.min(window.visualViewport.height * 0.92, containerPx - 8));
     ['point-form', 'sheet', 'history-panel'].forEach((id) => {
-      const el = document.getElementById(id);
+      const el = $(id);
       if (!el) return;
       // Auf dem Desktop liegt das Detail-Sheet als Seitenpanel mit festem
       // Rand (top/bottom 16px) - dort passt die 92%-Rechnung nicht mehr.

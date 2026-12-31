@@ -6,12 +6,21 @@
 	auto_https off
 }
 
+:80 {
+	# HTTP-Aufrufe (z.B. http://<IP>) direkt auf HTTPS umleiten
+	redir https://{host}{uri} 308
+}
+
 :443 {
 	# Statisches, selbstsigniertes Zertifikat (siehe generate-cert.sh),
 	# bewusst NICHT Caddys automatische "tls internal"-Verwaltung:
 	# Diese führte bei reinen IP-Adressen ohne SNI zu einem TLS-internal-error.
 	# Ein einmal erzeugtes, festes Zertifikat mit der IP als SAN umgeht das.
 	tls /certs/selfsigned.crt /certs/selfsigned.key
+
+	# /admin ohne abschließenden Slash würde relative Asset-Pfade
+	# (style.css, app.js) auf die Einsatz-App-Origin auflösen -> umleiten
+	redir /admin /admin/ 308
 
 	# keepalive off bei allen Diensten: erzwingt eine frische Verbindung (und damit
 	# frische Namensauflösung) bei jeder Anfrage. Ohne das hielt Caddy nach einem

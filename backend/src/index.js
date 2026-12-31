@@ -1,11 +1,19 @@
 import express from 'express';
-import cors from 'cors';
 import bcrypt from 'bcryptjs';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import pool from './db.js';
 import { signToken, requireAuth, requireRole, requireAuthFlexible } from './auth.js';
+import {
+  parseId,
+  validatePointBody,
+  validateUsername,
+  validatePassword,
+  validateSettings,
+  isValidImageSignature,
+  LIMITS,
+} from './validation.js';
 
 const UPLOAD_DIR = '/app/uploads';
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
@@ -18,13 +26,37 @@ if (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 16) {
 }
 
 const app = express();
+app.disable('x-powered-by');
 app.set('trust proxy', 1); // Caddy leitet X-Forwarded-For weiter, damit req.ip die echte Client-IP ist
-app.use(cors());
+
+// Einheitliche Sicherheits-Header für alle API-Antworten.
+// (Die Web-Oberflächen setzen ihre CSP/Header zusätzlich in nginx.)
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Permissions-Policy', 'geolocation=(), microphone=(), camera=()');
+  next();
+});
+
+// CORS ist bewusst NICHT aktiv: Beide Oberflächen werden über Caddy unter
+// derselben Origin ausgeliefert. Eine offene CORS-Freigabe würde nur unnötig
+// Zugriffe von fremden Seiten erlauben.
+
 app.use(express.json({ limit: '12mb' })); // genug Spielraum für ein Handyfoto als Base64
 // Fotos enthalten personenbezogene Daten (Eigentümer, Telefonnummer) und sind
 // deshalb nicht offen erreichbar. <img>-Tags können keine Header mitschicken,
 // daher akzeptiert requireAuthFlexible das Token zusätzlich als ?token=...
-app.use('/uploads', requireAuthFlexible, express.static(UPLOAD_DIR));
+app.use(
+  '/uploads',
+  requireAuthFlexible,
+  express.static(UPLOAD_DIR, {
+    index: false,
+    dotfiles: 'deny',
+    fallthrough: false,
+    setHeaders: (res) => res.setHeader('Cache-Control', 'private, max-age=3600'),
+  })
+);
 
 // Express 4 fängt Fehler in async-Route-Handlern NICHT ab - ohne diesen Wrapper
 // würde die Anfrage bei jedem DB-Fehler einfach ewig hängen, ohne eine Antwort.
@@ -36,20 +68,44 @@ const ah = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch
 const failedLogins = new Map();
 const LOGIN_WINDOW_MS = 10 * 60 * 1000;
 const LOGIN_MAX_FAILURES = 10;
-function loginTooOften(ip) {
-  const entry = failedLogins.get(ip);
-  if (!entry) return false;
-  if (Date.now() > entry.resetAt) { failedLogins.delete(ip); return false; }
-  return entry.count >= LOGIN_MAX_FAILURES;
-}
-function registerLoginFailure(ip) {
-  const entry = failedLogins.get(ip);
-  if (entry && Date.now() <= entry.resetAt) {
-    entry.count++;
-  } else {
-    failedLogins.set(ip, { count: 1, resetAt: Date.now() + LOGIN_WINDOW_MS });
+const LOGIN_MAP_MAX_ENTRIES = 5000;
+
+function pruneFailedLogins(now) {
+  for (const [ip, entry] of failedLogins) {
+    if (now > entry.resetAt) failedLogins.delete(ip);
+  }
+  // Notbremse gegen unbegrenztes Wachstum (viele verschiedene Client-IPs)
+  if (failedLogins.size > LOGIN_MAP_MAX_ENTRIES) {
+    const excess = failedLogins.size - LOGIN_MAP_MAX_ENTRIES;
+    let removed = 0;
+    for (const ip of failedLogins.keys()) {
+      failedLogins.delete(ip);
+      if (++removed >= excess) break;
+    }
   }
 }
+
+function loginTooOften(ip) {
+  const now = Date.now();
+  pruneFailedLogins(now);
+  const entry = failedLogins.get(ip);
+  if (!entry) return false;
+  return entry.count >= LOGIN_MAX_FAILURES;
+}
+
+function registerLoginFailure(ip) {
+  const now = Date.now();
+  const entry = failedLogins.get(ip);
+  if (entry && now <= entry.resetAt) {
+    entry.count++;
+  } else {
+    failedLogins.set(ip, { count: 1, resetAt: now + LOGIN_WINDOW_MS });
+  }
+}
+
+// Vergleichs-Hash, damit ein Login mit unbekanntem Benutzernamen zeitlich
+// nicht von einem mit falschem Passwort unterscheidbar ist (User-Enumeration).
+const DUMMY_HASH = bcrypt.hashSync('timing-only-dummy-password', 10);
 
 // --- Beim Start: Schema-Ergänzungen, die auch auf bereits laufenden Installationen greifen ---
 async function ensureSchema() {
@@ -67,6 +123,7 @@ async function ensureSchema() {
   await pool.query(`ALTER TABLE settings ADD COLUMN IF NOT EXISTS home_lat DOUBLE PRECISION`);
   await pool.query(`ALTER TABLE settings ADD COLUMN IF NOT EXISTS home_lng DOUBLE PRECISION`);
   await pool.query(`ALTER TABLE settings ADD COLUMN IF NOT EXISTS home_radius INTEGER`);
+  await pool.query(`CREATE INDEX IF NOT EXISTS point_history_deleted_idx ON point_history (change_type, changed_at DESC)`);
 
   // Wichtig: leere Umgebungsvariablen (Number('') wäre 0!) dürfen nicht als
   // Koordinate 0/0 (Null Island) interpretiert werden
@@ -96,16 +153,23 @@ async function ensureSchema() {
 }
 
 // --- Beim Start: ersten Admin-Nutzer anlegen, falls noch keiner existiert ---
+// Kein Standardpasswort: Fehlt ADMIN_PASSWORD bei leerer Nutzertabelle, bricht
+// der Start mit klarer Meldung ab, statt ein erratbares Passwort anzulegen.
 async function ensureAdminUser() {
   try {
     await ensureSchema();
     const { rows } = await pool.query('SELECT COUNT(*)::int AS count FROM users');
     if (rows[0].count === 0) {
-      if (!process.env.ADMIN_PASSWORD) {
-        console.error('Kein ADMIN_PASSWORD gesetzt – kein Admin-Nutzer angelegt (kein bekanntes Standardpasswort mehr). Bitte ADMIN_PASSWORD in der .env setzen und Backend neu starten.');
-        return;
+      const adminPassword = process.env.ADMIN_PASSWORD || '';
+      if (adminPassword.length < LIMITS.passwordMin) {
+        console.error(
+          'FEHLER: Keine Nutzer vorhanden und ADMIN_PASSWORD fehlt oder ist zu kurz (min. 8 Zeichen). '
+          + 'Bitte ADMIN_PASSWORD in der .env setzen und das Backend neu starten. '
+          + 'Es wird bewusst kein Standardpasswort angelegt.'
+        );
+        process.exit(1);
       }
-      const hash = await bcrypt.hash(process.env.ADMIN_PASSWORD, 10);
+      const hash = await bcrypt.hash(adminPassword, 10);
       await pool.query(
         `INSERT INTO users (username, password_hash, role) VALUES ('admin', $1, 'admin')`,
         [hash]
@@ -125,7 +189,7 @@ app.get('/api/health', (req, res) => res.json({ ok: true }));
 // --- Anmeldung ---
 app.post('/api/auth/login', ah(async (req, res) => {
   const { username, password } = req.body || {};
-  if (!username || !password) {
+  if (typeof username !== 'string' || typeof password !== 'string' || !username.trim() || !password) {
     return res.status(400).json({ error: 'Benutzername und Passwort erforderlich.' });
   }
   if (loginTooOften(req.ip)) {
@@ -133,7 +197,12 @@ app.post('/api/auth/login', ah(async (req, res) => {
   }
   const { rows } = await pool.query('SELECT * FROM users WHERE username = $1', [username.trim()]);
   const user = rows[0];
-  if (!user || !(await bcrypt.compare(password, user.password_hash))) {
+  // Auch ohne Treffer bcrypt rechnen lassen, damit die Antwortzeit keinen
+  // Rückschluss auf existierende Benutzernamen zulässt.
+  const passwordOk = user
+    ? await bcrypt.compare(password, user.password_hash)
+    : await bcrypt.compare(password, DUMMY_HASH).then(() => false);
+  if (!user || !passwordOk) {
     registerLoginFailure(req.ip);
     return res.status(401).json({ error: 'Benutzername oder Passwort ist falsch.' });
   }
@@ -141,12 +210,23 @@ app.post('/api/auth/login', ah(async (req, res) => {
   res.json({ token: signToken(user), role: user.role, username: user.username });
 }));
 
-// Eigenes Passwort ändern
+// Eigenes Passwort ändern (erfordert das aktuelle Passwort)
 app.post('/api/auth/change-password', requireAuth, ah(async (req, res) => {
-  const { newPassword } = req.body || {};
-  if (!newPassword || newPassword.length < 8) {
-    return res.status(400).json({ error: 'Neues Passwort muss mindestens 8 Zeichen haben.' });
+  const { currentPassword, newPassword } = req.body || {};
+  if (typeof currentPassword !== 'string' || !currentPassword) {
+    return res.status(400).json({ error: 'Bitte das aktuelle Passwort eingeben.' });
   }
+  const pwCheck = validatePassword(newPassword, { field: 'Neues Passwort' });
+  if (pwCheck.error) return res.status(400).json({ error: pwCheck.error });
+
+  const { rows } = await pool.query('SELECT password_hash FROM users WHERE id = $1', [req.user.id]);
+  if (!rows[0]) return res.status(401).json({ error: 'Benutzerkonto nicht gefunden.' });
+  const currentOk = await bcrypt.compare(currentPassword, rows[0].password_hash);
+  if (!currentOk) return res.status(400).json({ error: 'Aktuelles Passwort ist falsch.' });
+  if (currentPassword === newPassword) {
+    return res.status(400).json({ error: 'Das neue Passwort muss sich vom aktuellen unterscheiden.' });
+  }
+
   const hash = await bcrypt.hash(newPassword, 10);
   await pool.query('UPDATE users SET password_hash = $1 WHERE id = $2', [hash, req.user.id]);
   res.json({ ok: true });
@@ -154,22 +234,26 @@ app.post('/api/auth/change-password', requireAuth, ah(async (req, res) => {
 
 // Neue Nutzer anlegen (nur Admin)
 app.post('/api/users', requireAuth, requireRole('admin'), ah(async (req, res) => {
-  const { username, password, role } = req.body || {};
-  if (!username || !username.trim() || username.trim().length > 50 || !password || !['admin', 'gruppenfuehrer'].includes(role)) {
-    return res.status(400).json({ error: 'Benutzername, Passwort und gültige Rolle erforderlich.' });
+  const { username: rawUsername, password: rawPassword, role } = req.body || {};
+  const usernameCheck = validateUsername(rawUsername);
+  if (usernameCheck.error) return res.status(400).json({ error: usernameCheck.error });
+  const passwordCheck = validatePassword(rawPassword);
+  if (passwordCheck.error) return res.status(400).json({ error: passwordCheck.error });
+  if (!['admin', 'gruppenfuehrer'].includes(role)) {
+    return res.status(400).json({ error: 'Bitte eine gültige Rolle wählen.' });
   }
-  if (password.length < 8) {
-    return res.status(400).json({ error: 'Passwort muss mindestens 8 Zeichen haben.' });
-  }
-  const hash = await bcrypt.hash(password, 10);
+  const hash = await bcrypt.hash(passwordCheck.value, 10);
   try {
     await pool.query(
       'INSERT INTO users (username, password_hash, role) VALUES ($1, $2, $3)',
-      [username.trim(), hash, role]
+      [usernameCheck.value, hash, role]
     );
     res.status(201).json({ ok: true });
   } catch (err) {
-    res.status(409).json({ error: 'Benutzername existiert bereits.' });
+    if (err.code === '23505') {
+      return res.status(409).json({ error: 'Benutzername existiert bereits.' });
+    }
+    throw err;
   }
 }));
 
@@ -180,15 +264,12 @@ app.get('/api/settings', requireAuth, ah(async (req, res) => {
 }));
 
 app.put('/api/settings', requireAuth, requireRole('admin'), ah(async (req, res) => {
-  const { wehrname, overdue_months } = req.body || {};
-  if (!wehrname || !wehrname.trim()) {
-    return res.status(400).json({ error: 'Name darf nicht leer sein.' });
-  }
-  const months = Number(overdue_months);
-  if (!Number.isInteger(months) || months < 1 || months > 120) {
-    return res.status(400).json({ error: 'Prüfintervall muss zwischen 1 und 120 Monaten liegen.' });
-  }
-  await pool.query('UPDATE settings SET wehrname = $1, overdue_months = $2 WHERE id = 1', [wehrname.trim(), months]);
+  const check = validateSettings(req.body);
+  if (check.error) return res.status(400).json({ error: check.error });
+  await pool.query(
+    'UPDATE settings SET wehrname = $1, overdue_months = $2 WHERE id = 1',
+    [check.value.wehrname, check.value.overdue_months]
+  );
   res.json({ ok: true });
 }));
 
@@ -211,29 +292,15 @@ app.get('/api/categories', requireAuth, ah(async (req, res) => {
 }));
 
 // --- Punkte ---
-// Einheitliche Prüfung der Punkt-Felder, damit fehlerhafte Eingaben als
-// verständlicher 400 ankommen statt als DB-Fehler 500 (oder gar hängende Anfrage)
-function validatePointBody(b) {
-  if (!b.name || typeof b.name !== 'string' || !b.name.trim() || b.name.trim().length > 200) {
-    return 'Name ist erforderlich (max. 200 Zeichen).';
-  }
-  const lat = Number(b.lat);
-  const lng = Number(b.lng);
-  if (!Number.isFinite(lat) || lat < -90 || lat > 90) return 'Breitengrad ungültig.';
-  if (!Number.isFinite(lng) || lng < -180 || lng > 180) return 'Längengrad ungültig.';
-  if (b.category_id == null || !Number.isInteger(Number(b.category_id))) return 'Kategorie ungültig.';
-  if (b.capacity_liters != null && (!Number.isInteger(Number(b.capacity_liters)) || Number(b.capacity_liters) < 0)) {
-    return 'Fassungsvermögen muss eine ganze Zahl ≥ 0 sein.';
-  }
-  if (b.last_checked != null && !/^\d{4}-\d{2}-\d{2}$/.test(b.last_checked)) {
-    return 'Ungültiges Datum für die letzte Prüfung.';
-  }
-  return null;
-}
-
 async function categoryExists(id) {
   const { rows } = await pool.query('SELECT 1 FROM categories WHERE id = $1', [id]);
   return rows.length > 0;
+}
+
+function pointColumnsForHistory() {
+  return `p.id, p.name, p.category_id, ST_X(p.geom) AS lng, ST_Y(p.geom) AS lat,
+          p.capacity_liters, p.accessibility, p.condition_note, p.owner_name,
+          p.owner_phone, p.key_deposit_note, p.last_checked, p.photo_url`;
 }
 
 app.get('/api/points', requireAuth, ah(async (req, res) => {
@@ -247,20 +314,25 @@ app.get('/api/points', requireAuth, ah(async (req, res) => {
   res.json(rows);
 }));
 
-// ID-Parameter einheitlich prüfen: /api/points/abc soll als verständlicher
-// 400 ankommen statt als Postgres-Fehler
-function parseId(raw) {
-  const id = Number(raw);
-  return Number.isInteger(id) && id > 0 ? id : null;
-}
+// Gelöschte Punkte einsehen (Daten bleiben im Verlauf erhalten, auch nach dem Löschen)
+app.get('/api/points/deleted', requireAuth, requireRole('admin'), ah(async (req, res) => {
+  const { rows } = await pool.query(`
+    SELECT h.id AS history_id, h.point_id, h.old_data, h.changed_at, u.username
+    FROM point_history h
+    LEFT JOIN users u ON u.id = h.changed_by
+    WHERE h.change_type = 'deleted'
+      AND NOT (COALESCE(h.old_data, '{}'::jsonb) ? 'restored_point_id')
+    ORDER BY h.changed_at DESC
+  `);
+  res.json(rows);
+}));
 
 app.post('/api/points', requireAuth, ah(async (req, res) => {
-  const b = req.body || {};
-  const validationError = validatePointBody(b);
-  if (validationError) return res.status(400).json({ error: validationError });
+  const check = validatePointBody(req.body);
+  if (check.error) return res.status(400).json({ error: check.error, errors: check.errors });
+  const b = check.value;
 
-  const categoryId = Number(b.category_id);
-  if (!(await categoryExists(categoryId))) {
+  if (!(await categoryExists(b.category_id))) {
     return res.status(400).json({ error: 'Unbekannte Kategorie.' });
   }
 
@@ -271,9 +343,9 @@ app.post('/api/points', requireAuth, ah(async (req, res) => {
      VALUES
        ($1, $2, ST_SetSRID(ST_MakePoint($3, $4), 4326), $5, $6, $7, $8, $9, $10, $11, $12)
      RETURNING id`,
-    [b.name.trim(), categoryId, Number(b.lng), Number(b.lat), b.capacity_liters == null || b.capacity_liters === '' ? null : Number(b.capacity_liters), b.accessibility || null,
-     b.condition_note || null, b.owner_name || null, b.owner_phone || null,
-     b.key_deposit_note || null, b.last_checked || null, req.user.id]
+    [b.name, b.category_id, b.lng, b.lat, b.capacity_liters, b.accessibility,
+     b.condition_note, b.owner_name, b.owner_phone, b.key_deposit_note,
+     b.last_checked, req.user.id]
   );
   await pool.query(
     `INSERT INTO point_history (point_id, changed_by, change_type, new_data)
@@ -287,15 +359,17 @@ app.put('/api/points/:id', requireAuth, ah(async (req, res) => {
   const id = parseId(req.params.id);
   if (id == null) return res.status(400).json({ error: 'Ungültige Punkt-ID.' });
 
-  const b = req.body || {};
-  const validationError = validatePointBody(b);
-  if (validationError) return res.status(400).json({ error: validationError });
+  const check = validatePointBody(req.body);
+  if (check.error) return res.status(400).json({ error: check.error, errors: check.errors });
+  const b = check.value;
 
-  const { rows: old } = await pool.query('SELECT * FROM points WHERE id = $1', [id]);
+  const { rows: old } = await pool.query(
+    `SELECT ${pointColumnsForHistory()} FROM points p WHERE p.id = $1`,
+    [id]
+  );
   if (!old[0]) return res.status(404).json({ error: 'Punkt nicht gefunden.' });
 
-  const categoryId = Number(b.category_id);
-  if (!(await categoryExists(categoryId))) {
+  if (!(await categoryExists(b.category_id))) {
     return res.status(400).json({ error: 'Unbekannte Kategorie.' });
   }
 
@@ -306,9 +380,9 @@ app.put('/api/points/:id', requireAuth, ah(async (req, res) => {
        owner_name = $8, owner_phone = $9, key_deposit_note = $10,
        last_checked = $11, updated_at = now()
      WHERE id = $12`,
-    [b.name.trim(), categoryId, Number(b.lng), Number(b.lat), b.capacity_liters == null || b.capacity_liters === '' ? null : Number(b.capacity_liters), b.accessibility || null,
-     b.condition_note || null, b.owner_name || null, b.owner_phone || null,
-     b.key_deposit_note || null, b.last_checked || null, id]
+    [b.name, b.category_id, b.lng, b.lat, b.capacity_liters, b.accessibility,
+     b.condition_note, b.owner_name, b.owner_phone, b.key_deposit_note,
+     b.last_checked, id]
   );
   await pool.query(
     `INSERT INTO point_history (point_id, changed_by, change_type, old_data, new_data)
@@ -324,7 +398,7 @@ app.delete('/api/points/:id', requireAuth, requireRole('admin'), ah(async (req, 
   if (id == null) return res.status(400).json({ error: 'Ungültige Punkt-ID.' });
 
   const { rows: old } = await pool.query(
-    `SELECT p.*, ST_X(geom) AS lng, ST_Y(geom) AS lat, c.label AS category_label
+    `SELECT ${pointColumnsForHistory()}, c.label AS category_label
      FROM points p JOIN categories c ON c.id = p.category_id
      WHERE p.id = $1`,
     [id]
@@ -351,25 +425,13 @@ app.get('/api/points/:id/history', requireAuth, ah(async (req, res) => {
   if (id == null) return res.status(400).json({ error: 'Ungültige Punkt-ID.' });
 
   const { rows } = await pool.query(
-    `SELECT h.*, u.username
+    `SELECT h.id, h.point_id, h.change_type, h.old_data, h.new_data, h.changed_at, u.username
      FROM point_history h
      LEFT JOIN users u ON u.id = h.changed_by
-     WHERE point_id = $1
-     ORDER BY changed_at DESC`,
+     WHERE h.point_id = $1
+     ORDER BY h.changed_at DESC`,
     [id]
   );
-  res.json(rows);
-}));
-
-// Gelöschte Punkte einsehen (Daten bleiben im Verlauf erhalten, auch nach dem Löschen)
-app.get('/api/points/deleted', requireAuth, requireRole('admin'), ah(async (req, res) => {
-  const { rows } = await pool.query(`
-    SELECT h.point_id, h.old_data, h.changed_at, u.username
-    FROM point_history h
-    LEFT JOIN users u ON u.id = h.changed_by
-    WHERE h.change_type = 'deleted'
-    ORDER BY h.changed_at DESC
-  `);
   res.json(rows);
 }));
 
@@ -378,72 +440,108 @@ app.post('/api/points/deleted/:pointId/restore', requireAuth, requireRole('admin
   const id = parseId(req.params.pointId);
   if (id == null) return res.status(400).json({ error: 'Ungültige Punkt-ID.' });
 
-  const { rows } = await pool.query(
-    `SELECT old_data FROM point_history WHERE point_id = $1 AND change_type = 'deleted' ORDER BY changed_at DESC LIMIT 1`,
-    [id]
-  );
-  if (!rows[0]) return res.status(404).json({ error: 'Kein gelöschter Punkt mit dieser ID gefunden.' });
-  const d = rows[0].old_data;
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rows } = await client.query(
+      `SELECT h.id, h.old_data FROM point_history h
+       WHERE h.point_id = $1 AND h.change_type = 'deleted'
+         AND NOT (COALESCE(h.old_data, '{}'::jsonb) ? 'restored_point_id')
+       ORDER BY h.changed_at DESC LIMIT 1 FOR UPDATE`,
+      [id]
+    );
+    if (!rows[0]) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Kein gelöschter (oder bereits wiederhergestellter) Punkt mit dieser ID gefunden.' });
+    }
+    const d = rows[0].old_data || {};
+    const check = validatePointBody({
+      ...d,
+      name: d.name,
+      category_id: d.category_id,
+      lat: d.lat,
+      lng: d.lng,
+    });
+    if (check.error) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: `Gespeicherte Daten sind unvollständig: ${check.error}` });
+    }
+    const v = check.value;
+    if (!(await client.query('SELECT 1 FROM categories WHERE id = $1', [v.category_id])).rows[0]) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'Die Kategorie dieses Punktes existiert nicht mehr.' });
+    }
 
-  if (!(await categoryExists(Number(d.category_id)))) {
-    return res.status(400).json({ error: 'Die Kategorie dieses Punktes existiert nicht mehr.' });
+    const { rows: created } = await client.query(
+      `INSERT INTO points
+         (name, category_id, geom, capacity_liters, accessibility, condition_note,
+          owner_name, owner_phone, key_deposit_note, last_checked, created_by)
+       VALUES
+         ($1, $2, ST_SetSRID(ST_MakePoint($3, $4), 4326), $5, $6, $7, $8, $9, $10, $11, $12)
+       RETURNING id`,
+      [v.name, v.category_id, v.lng, v.lat, v.capacity_liters, v.accessibility, v.condition_note,
+       v.owner_name, v.owner_phone, v.key_deposit_note, v.last_checked, req.user.id]
+    );
+    const newId = created[0].id;
+
+    await client.query(
+      `UPDATE point_history
+       SET old_data = COALESCE(old_data, '{}'::jsonb) || jsonb_build_object('restored_point_id', $2::int)
+       WHERE id = $1`,
+      [rows[0].id, newId]
+    );
+    await client.query(
+      `INSERT INTO point_history (point_id, changed_by, change_type, new_data)
+       VALUES ($1, $2, 'restored', $3)`,
+      [newId, req.user.id, JSON.stringify(v)]
+    );
+    await client.query('COMMIT');
+    res.status(201).json({ id: newId });
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
   }
-
-  const { rows: created } = await pool.query(
-    `INSERT INTO points
-       (name, category_id, geom, capacity_liters, accessibility, condition_note,
-        owner_name, owner_phone, key_deposit_note, last_checked, created_by)
-     VALUES
-       ($1, $2, ST_SetSRID(ST_MakePoint($3, $4), 4326), $5, $6, $7, $8, $9, $10, $11, $12)
-     RETURNING id`,
-    [d.name, d.category_id, d.lng, d.lat, d.capacity_liters, d.accessibility, d.condition_note,
-     d.owner_name, d.owner_phone, d.key_deposit_note, d.last_checked, req.user.id]
-  );
-
-  await pool.query(
-    `INSERT INTO point_history (point_id, changed_by, change_type, new_data)
-     VALUES ($1, $2, 'restored', $3)`,
-    [created[0].id, req.user.id, JSON.stringify(d)]
-  );
-
-  res.status(201).json({ id: created[0].id });
 }));
 
 // --- Foto-Upload ---
 const ALLOWED_IMAGE_TYPES = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp' };
+const MAX_PHOTO_BYTES = 8 * 1024 * 1024;
 
 app.post('/api/points/:id/photo', requireAuth, ah(async (req, res) => {
   const id = parseId(req.params.id);
   if (id == null) return res.status(400).json({ error: 'Ungültige Punkt-ID.' });
 
   const { photo_base64 } = req.body || {};
-  if (!photo_base64 || !photo_base64.startsWith('data:')) {
+  if (typeof photo_base64 !== 'string' || !photo_base64.startsWith('data:')) {
     return res.status(400).json({ error: 'Kein gültiges Bild übermittelt.' });
   }
 
-  const match = photo_base64.match(/^data:(image\/[a-zA-Z]+);base64,(.+)$/);
+  const match = photo_base64.match(/^data:(image\/[a-zA-Z]+);base64,([A-Za-z0-9+/=\r\n]+)$/);
   if (!match || !ALLOWED_IMAGE_TYPES[match[1]]) {
     return res.status(400).json({ error: 'Nur JPEG-, PNG- oder WebP-Bilder sind erlaubt.' });
   }
 
-  const { rows: existing } = await pool.query('SELECT * FROM points WHERE id = $1', [id]);
+  const buffer = Buffer.from(match[2], 'base64');
+  if (buffer.length === 0) return res.status(400).json({ error: 'Die Bilddatei ist leer.' });
+  if (buffer.length > MAX_PHOTO_BYTES) {
+    return res.status(413).json({ error: 'Bild ist zu groß (max. 8 MB).' });
+  }
+  if (!isValidImageSignature(buffer, match[1])) {
+    return res.status(400).json({ error: 'Die Datei ist kein gültiges Bild des angegebenen Formats.' });
+  }
+
+  const { rows: existing } = await pool.query('SELECT id, photo_url FROM points WHERE id = $1', [id]);
   if (!existing[0]) return res.status(404).json({ error: 'Punkt nicht gefunden.' });
 
   const ext = ALLOWED_IMAGE_TYPES[match[1]];
   const filename = `${id}-${crypto.randomBytes(6).toString('hex')}.${ext}`;
-  const buffer = Buffer.from(match[2], 'base64');
-
-  // Grobe Größenprüfung (max. 8 MB nach Dekodierung)
-  if (buffer.length > 8 * 1024 * 1024) {
-    return res.status(413).json({ error: 'Bild ist zu groß (max. 8 MB).' });
-  }
-
-  fs.writeFileSync(path.join(UPLOAD_DIR, filename), buffer);
+  fs.writeFileSync(path.join(UPLOAD_DIR, filename), buffer, { mode: 0o640 });
 
   // Altes Foto aufräumen, falls vorhanden
   if (existing[0].photo_url) {
-    const oldFile = path.basename(existing[0].photo_url);
-    const oldPath = path.join(UPLOAD_DIR, oldFile);
+    const oldPath = path.join(UPLOAD_DIR, path.basename(existing[0].photo_url));
     if (fs.existsSync(oldPath)) fs.unlinkSync(oldPath);
   }
 
@@ -458,14 +556,23 @@ app.post('/api/points/:id/photo', requireAuth, ah(async (req, res) => {
   res.json({ photo_url: photoUrl });
 }));
 
-// --- Zentraler Fehlerhandler: DB-/Code-Fehler werden als sauberes 500-JSON ---
+// --- Zentraler Fehlerhandler: DB-/Code-Fehler werden als sauberes JSON ---
 // beantwortet statt die Anfrage ewig hängen zu lassen (Express 4 fängt
 // async-Fehler ohne den ah()-Wrapper oben ohnehin nicht ab).
 app.use((err, req, res, next) => {
   if (res.headersSent) return next(err);
+  if (err.type === 'entity.too.large') {
+    return res.status(413).json({ error: 'Die Anfrage ist zu groß (max. 12 MB).' });
+  }
+  if (err instanceof SyntaxError && err.status === 400 && 'body' in err) {
+    return res.status(400).json({ error: 'Ungültige Anfrage (fehlerhaftes JSON).' });
+  }
+  if (err.status === 404 || err.statusCode === 404) {
+    return res.status(404).json({ error: 'Nicht gefunden.' });
+  }
   console.error(`Fehler bei ${req.method} ${req.originalUrl}:`, err.message);
   res.status(500).json({ error: 'Interner Serverfehler. Bitte erneut versuchen.' });
 });
 
-const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => console.log(`Feuerwehr-Kataster Backend läuft auf Port ${PORT}`));
+const PORT = Number(process.env.PORT) || 3000;
+app.listen(PORT, '0.0.0.0', () => console.log(`Feuerwehr-Kataster Backend läuft auf Port ${PORT}`));
