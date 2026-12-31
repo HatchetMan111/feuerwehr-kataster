@@ -13,6 +13,10 @@ euer VPN ins Feuerwehr-Netz.
 
 ![Vorschaubild der Web-UI von Feuerwehr-Kataster](docs/preview.webp)
 
+> Hinweis: Die Vorschaubilder zeigen fiktive Demo-Daten einer Testinstanz.
+> Eine normale Installation startet mit **leerer Punktliste** – es werden keine
+> Demo-Punkte angelegt.
+
 <details>
 <summary>Mobile Ansicht (Einsatz-PWA)</summary>
 
@@ -343,6 +347,30 @@ Erlaubte Farben für neue Kategorien: `teal` (Wasserquellen), `coral`
 (Gefahren), `gray` (Sonstiges) – das steuert die Farbe auf der Karte und die
 Filter-Chips. Unbekannte Farben werden immer angezeigt.
 
+## Eigene Daten & Zurücksetzen
+
+Eine frische Installation enthält **keine Demo-Punkte**: Es gibt nur die
+vorbelegten Kategorien, die Standard-Einstellungen und den Admin-Zugang.
+Eigene Punkte werden direkt in der Einsatz-App („+“) oder in der Verwaltung
+(„Neuen Punkt anlegen“) erfasst. Einzelne Punkte löscht ein Admin in der
+Verwaltung (Detailpanel → „Löschen“); gelöschte Punkte bleiben im Papierkorb
+und können dort wiederhergestellt werden.
+
+Soll die Punktliste komplett zurückgesetzt werden (z. B. nach Demodaten oder
+für einen sauberen Neustart), gibt es im Container das Skript `reset-data.sh`:
+
+```bash
+cd /opt/feuerwehr-kataster
+bash reset-data.sh          # fragt nach Bestätigung ("ja" eingeben)
+bash reset-data.sh --yes    # ohne Rückfrage (Automation)
+```
+
+Es löscht **alle Punkte, Fotos und den Änderungsverlauf endgültig**.
+Kategorien, Benutzer, Einstellungen, Zertifikat und Kartenmaterial bleiben
+erhalten. Vorher ein Backup ziehen (siehe „Produktiv nutzen“, Schritt 8).
+Einzelne Kategorien lassen sich per SQL ergänzen (siehe Abschnitt
+„Kategorien“); Benutzer und Passwörter verwaltet der Admin in der Verwaltung.
+
 ## Datenschutz
 
 Auch beim rein lokalen Betrieb bleibt eure Feuerwehr datenschutzrechtlich für
@@ -395,6 +423,7 @@ update.sh               Update im Container (git pull + docker compose build)
 setup-tiles.sh          Kartenmaterial von Geofabrik laden/zuschneiden/importieren
 generate-cert.sh        Selbstsigniertes TLS-Zertifikat mit IP als SAN
 check-disk.sh           Speicherplatz-Prüfung → status/disk.json
+reset-data.sh           Alle Punkte/Fotos/Verlauf löschen (Kategorien/Benutzer bleiben)
 docker-compose.yml      Dienste: caddy, postgis, backend, admin-web, einsatz-pwa, tileserver
 caddy/Caddyfile         TLS, HTTP→HTTPS, Routen (/api, /uploads, /tiles, /admin, /)
 backend/src/index.js    Express-API (Auth, Punkte, Historie, Fotos, Settings)
