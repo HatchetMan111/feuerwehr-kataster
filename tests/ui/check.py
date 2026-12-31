@@ -3,7 +3,7 @@
 
 Startet den Mock-Server (tests/ui/mock-server.mjs), prüft beide Oberflächen
 über mehrere Breiten, PWA-Bausteine, Offline-Verhalten und erzeugt die
-Vorschaubilder docs/preview.png, docs/preview-mobile.png, docs/preview-admin.png.
+Screenshots werden nach tests/ui/preview-*.png geschrieben (nicht versioniert).
 """
 import json
 import os
@@ -282,7 +282,7 @@ def run_desktop_checks(browser):
         }""")
         check(focus_ok, f"Desktop {w}px: :focus-visible per Tab sichtbar")
         if w == 1440:
-            page.screenshot(path=str(ROOT / "docs" / "preview.png"))
+            page.screenshot(path=str(ROOT / "tests" / "ui" / "preview-desktop.png"))
         # Liste + Suche am Desktop
         nav_sel = "#desktop-nav" if w >= 900 else "#bottom-nav"
         page.locator(f"{nav_sel} .nav-btn[data-view=list]").click()
@@ -304,7 +304,7 @@ def run_mobile_screenshot(browser):
     login(page)
     wait_pwa_ready(page)
     time.sleep(0.5)
-    page.screenshot(path=str(ROOT / "docs" / "preview-mobile.png"))
+    page.screenshot(path=str(ROOT / "tests" / "ui" / "preview-mobile.png"))
     ctx.close()
 
 
@@ -509,7 +509,7 @@ def run_admin_checks(browser):
     page.wait_for_function("() => !document.getElementById('history-list').textContent.includes('Lade Verlauf')", timeout=5000)
     # Screenshot mit geöffnetem Verlauf? Besser Hauptansicht mit Detailpanel
     page.locator("#history-close").click()
-    page.screenshot(path=str(ROOT / "docs" / "preview-admin.png"))
+    page.screenshot(path=str(ROOT / "tests" / "ui" / "preview-admin.png"))
     page.locator("#detail-close").click()
     check(page.locator("#detail-panel").is_hidden(), "Admin 1440px: Detailpanel schließt per ✕")
     # Gelöschte Punkte öffnen/schließen

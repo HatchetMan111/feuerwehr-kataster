@@ -3,3 +3,6 @@ node_modules/
 tiles/
 caddy/certs/
 status/
+
+# Von UI-Tests erzeugte lokale Screenshots
+tests/ui/preview-*.png

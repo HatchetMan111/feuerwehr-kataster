@@ -11,19 +11,19 @@ Die Anwendung läuft komplett **lokal auf eurem eigenen Proxmox-Server**, ohne
 Cloud-Anbieter, ohne Tracker, ohne externe CDNs. Zugriff ausschließlich über
 euer VPN ins Feuerwehr-Netz.
 
-![Vorschaubild der Web-UI von Feuerwehr-Kataster](docs/preview.png)
+![Vorschaubild der Web-UI von Feuerwehr-Kataster](docs/preview.webp)
 
 <details>
 <summary>Mobile Ansicht (Einsatz-PWA)</summary>
 
-![Mobile Ansicht der Einsatz-PWA](docs/preview-mobile.png)
+![Mobile Ansicht der Einsatz-PWA](docs/preview-mobile.webp)
 
 </details>
 
 <details>
 <summary>Verwaltungsoberfläche (Admin-Web)</summary>
 
-![Verwaltungsoberfläche mit Kartendetail](docs/preview-admin.png)
+![Verwaltungsoberfläche mit Kartendetail](docs/preview-admin.webp)
 
 </details>
 
@@ -469,12 +469,56 @@ python3 tests/ui/check.py
     Platzierungs-Flow für neue Punkte, Sidebar-Scroll, Labels, Inline-Fehler,
     Detailpanel, Verlauf, gelöschte Punkte, Passwortwechsel mit aktuellem
     Passwort.
-  - Screenshots: `docs/preview.png` (1440×900), `docs/preview-mobile.png`
-    (390×844), `docs/preview-admin.png` (1440×900) – Demo-Daten fiktiv.
+  - Screenshots: `docs/preview.webp` (1440×900), `docs/preview-mobile.webp`
+    (390×844), `docs/preview-admin.webp` (1440×900) – Demo-Daten fiktiv.
 
-**Live-Test auf ProxSmartHome:** wird nach dem Push über den veröffentlichten
-One-Liner ausgeführt und hier mit Datum, CT-ID, IP, Reboot-/Update-Ergebnis
-und UI-/PWA-Check ergänzt.
+**Live-Test auf ProxSmartHome (2026-12-31, Commit `eee1212`):**
+
+- **Host/Umgebung:** ProxSmartHome, PVE 9.1.1, Debian-13-Template (`amd64`),
+  2 vCPU / 6 GB RAM / 16 GB Disk. Storage-Autoauswahl lehnte `local-lvm` wegen
+  der 25-%-Thin-Pool-Reserve korrekt ab und wählte `local` (16 GB passten in
+  die Reserveprüfung).
+- **Installation über den veröffentlichten One-Liner** (exakt wie oben) mit
+  `--non-interactive --id 230 --wehrname "Feuerwehr Musterstadt" --bundesland
+  bremen --standort "Am Markt 1, 28195 Bremen" --radius 3 --disk 16
+  --password …`: **Exit 0**, Zusammenfassung mit `https://10.120.1.240`,
+  Admin-Passwort und Kartenmaterial `ok`.
+  - `pct config 230`: `hostname: feuerwehr-kataster`, `unprivileged: 1`,
+    `onboot: 1`, `features: nesting=1,keyctl=1`,
+    `rootfs: local:230/vm-230-disk-0.raw,size=16G`; `.env` mit Rechten `600`.
+  - Laufende Dienste: `postgis backend admin-web einsatz-pwa caddy
+    tileserver`.
+  - Kartenmaterial: Geofabrik Bremen geladen, MD5 OK, 3-km-Ausschnitt
+    importiert; Kachel `GET /tiles/13/…png` → 200 `image/png`.
+  - HTTP-Checks: `/api/health` 200, `/manifest.webmanifest` 200
+    `application/manifest+json`, `/admin` 308 → `/admin/`, `http://` 308 →
+    `https://`.
+- **UI/Login live per Playwright** (Mobile 390×844 + Desktop 1440×900):
+  **20/20** – Login, Punkt über die echte UI angelegt, Liste, Detail mit
+  Telefon/Schlüssel-Depot, Änderungsverlauf, Admin-Web inkl.
+  `/admin/`-Redirect und Detailpanel, keine JS-/Konsolenfehler. Die
+  Vorschaubilder `docs/preview.webp`, `docs/preview-mobile.webp` und
+  `docs/preview-admin.webp` stammen aus dieser Live-Instanz (fiktive
+  Demo-Punkte).
+- **PWA/Offline live über SSH-Tunnel auf `localhost`** (Secure Context):
+  **12/12** – Manifest/Content-Type/Icons, CSP-/Security-Header, Service
+  Worker registriert und aktiv, Offline-Reload zeigt App-Shell, gecachte
+  Punkte und Offline-Banner. Direkt über `https://10.120.1.240` mit
+  selbstsigniertem Zertifikat blockiert Chrom den Service Worker
+  (`SecurityError: SSL certificate error`) – erwartet, bis das Zertifikat auf
+  dem Gerät als vertrauenswürdig installiert ist (siehe „TLS-Zertifikat“).
+- **Reboot-Test:** `pct reboot 230` → `/api/health` nach ~6 s wieder 200,
+  alle 5 Dienste `running`, `onboot: 1` unverändert.
+- **Update-Test:** veröffentlichter One-Liner mit `--update --id 230` →
+  **Exit 0**, Healthcheck OK; `.env`- und Zertifikat-Hash unverändert,
+  Punktdaten-Hash vorher/nachher identisch, Tileserver blieb „Running“.
+- **Hinweis:** Der erste Live-Lauf deckte einen Build-Fehler auf (`nginx.conf`
+  war per `.dockerignore` aus dem Build-Kontext ausgeschlossen) → in
+  `eee1212` behoben, fehlgeschlagenen Container entfernt und die komplette
+  Installation über den veröffentlichten One-Liner erneut durchgeführt.
+- Der Test-Container 230 lief zum Abschluss als Demo-Instanz mit fiktiven
+  Punkten weiter; Entfernen mit
+  `… install.sh --uninstall --id 230 --yes`.
 
 ## Bekannte Stolpersteine
 
